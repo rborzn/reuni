@@ -35,6 +35,8 @@ describe('protocolo de diagnóstico', () => {
     expect(parsePresenceMessage(message)?.displayName).toBe('Notebook');
     expect(parsePresenceMessage(message.replace('9000', '100'))).toBeNull();
     expect(parsePresenceMessage(message.replace('"ttlMs":9000', '"ttlMs":9000,"signalPort":0'))).toBeNull();
+    expect(parsePresenceMessage(message.replace('"ttlMs":9000', '"ttlMs":9000,"fileTransferPort":45824'))?.fileTransferPort).toBe(45824);
+    expect(parsePresenceMessage(message.replace('"ttlMs":9000', '"ttlMs":9000,"fileTransferPort":0'))).toBeNull();
   });
 
   it('aceita oferta e ICE de sinalização LAN com destinatário explícito', () => {

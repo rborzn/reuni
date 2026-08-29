@@ -55,6 +55,7 @@ export class PresenceRegistry {
         lastSeenAt: new Date(record.lastSeenMs).toISOString(),
         isLocal: false,
         ...(record.message.signalPort === undefined ? {} : { signalPort: record.message.signalPort }),
+        ...(record.message.fileTransferPort === undefined ? {} : { fileTransferPort: record.message.fileTransferPort }),
       }));
   }
 }
@@ -67,6 +68,7 @@ export class PresenceManager {
   private displayName = '';
   private participantId = '';
   private signalPort?: number;
+  private fileTransferPort?: number;
   private signalTransport?: LanSignalTransport;
   private lastError?: string;
   private readonly registry = new PresenceRegistry();
@@ -101,6 +103,7 @@ export class PresenceManager {
       throw new Error('A porta de sinalização deve estar entre 1 e 65535.');
     }
     this.signalPort = signalPort;
+    this.fileTransferPort = undefined;
     this.lastError = undefined;
     const port = this.options.port ?? PRESENCE_PORT;
     if (signalPort !== undefined && signalPort === port) {
@@ -184,6 +187,14 @@ export class PresenceManager {
     await this.signalTransport.send(message, address, port);
   }
 
+  setFileTransferPort(port: number): void {
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('A porta de arquivos deve estar entre 1 e 65535.');
+    if (!this.active) throw new Error('A presença LAN não está ativa.');
+    this.fileTransferPort = port;
+    this.send('online');
+    this.emitState();
+  }
+
   private handleMessage(data: Buffer, address: string, remotePort: number): void {
     const message = parsePresenceMessage(data);
     if (!message || !this.active || message.roomId !== this.roomId || message.participantId === this.participantId) return;
@@ -197,6 +208,7 @@ export class PresenceManager {
       type: 'presence', version: 1, status, roomId: this.roomId, participantId: this.participantId,
       displayName: this.displayName, timestamp: Date.now(), ttlMs: PRESENCE_TTL_MS,
       ...(this.signalPort === undefined ? {} : { signalPort: this.signalPort }),
+      ...(this.fileTransferPort === undefined ? {} : { fileTransferPort: this.fileTransferPort }),
     };
     const payload = serializePresenceMessage(message);
     const port = this.options.port ?? PRESENCE_PORT;
@@ -212,6 +224,7 @@ export class PresenceManager {
       participantId: this.participantId, roomId: this.roomId, displayName: this.displayName,
       lastSeenAt: new Date(now).toISOString(), presencePort: this.options.port ?? PRESENCE_PORT, isLocal: true,
       ...(this.signalPort === undefined ? {} : { signalPort: this.signalPort }),
+      ...(this.fileTransferPort === undefined ? {} : { fileTransferPort: this.fileTransferPort }),
     };
   }
 

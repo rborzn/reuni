@@ -7,6 +7,7 @@ import { ClientTestManager } from '../network/client';
 import { HostManager } from '../network/host';
 import { listNetworkAddresses } from '../network/interfaces';
 import { LabLogger } from '../network/logger';
+import { FileTransferSession } from '../network/fileTransferSession';
 import { PresenceManager } from '../network/presence';
 
 let mainWindow: BrowserWindow | null = null;
@@ -29,6 +30,9 @@ const tests = new ClientTestManager(
   (report) => emit({ type: 'test-complete', payload: report }),
 );
 const presence = new PresenceManager(logger, (state) => emit({ type: 'presence-state', payload: state }));
+let fileTransferSession: FileTransferSession | null = null;
+let selectedSharedRoot: string | null = null;
+let listedSharedPaths = new Set<string>();
 
 function createWindow(): void {
   mainWindow = new BrowserWindow({
@@ -55,8 +59,37 @@ function createWindow(): void {
 
 function registerIpc(): void {
   ipcMain.handle('network:list-interfaces', () => listNetworkAddresses());
-  ipcMain.handle('presence:start', (_event, options: PresenceOptions) => presence.start(options.roomId, options.displayName, options.signalPort));
-  ipcMain.handle('presence:stop', () => presence.stop());
+  ipcMain.handle('presence:start', async (_event, options: PresenceOptions) => {
+    const state = await presence.start(options.roomId, options.displayName, options.signalPort);
+    if (state.localParticipantId && state.roomId) {
+      const session = new FileTransferSession(
+        state.localParticipantId,
+        state.roomId,
+        path.join(app.getPath('temp'), 'reuni-file-transfers'),
+        { onProgress: (snapshot) => emit({ type: 'file-transfer', payload: snapshot }) },
+      );
+      fileTransferSession = session;
+      try {
+        const fileTransferPort = await session.startTransport({
+          onError: (error) => logger.add({ level: 'error', result: `Transferência de arquivos: ${error.message}` }),
+        });
+        presence.setFileTransferPort(fileTransferPort);
+      } catch (reason) {
+        await session.stopTransport();
+        fileTransferSession = null;
+        await presence.stop();
+        throw reason;
+      }
+    }
+    return state;
+  });
+  ipcMain.handle('presence:stop', async () => {
+    const session = fileTransferSession;
+    fileTransferSession = null;
+    await session?.stopTransport();
+    const state = await presence.stop();
+    return state;
+  });
   ipcMain.handle('presence:get-state', () => presence.getState());
   ipcMain.handle('host:start', (_event, options: HostOptions) => host.start(options));
   ipcMain.handle('host:stop', async () => {
@@ -126,9 +159,45 @@ function registerIpc(): void {
     if (typeof selected !== 'string' || !selected) return null;
     const stats = await fs.stat(selected).catch(() => null);
     if (!stats || !stats.isDirectory()) throw new Error('O caminho selecionado não é um diretório válido.');
+    selectedSharedRoot = selected;
+    listedSharedPaths = new Set<string>();
     return selected;
   });
-  ipcMain.handle('shared:list-directory', (_event, rootPath: string) => listSharedDirectory(rootPath));
+  ipcMain.handle('shared:list-directory', (_event, rootPath: string) => {
+    if (!selectedSharedRoot || rootPath !== selectedSharedRoot) throw new Error('Selecione novamente o diretório compartilhado nesta sessão.');
+    return listSharedDirectory(rootPath);
+  });
+  ipcMain.handle('shared:list-transfers', () => fileTransferSession?.list() ?? []);
+  ipcMain.handle('shared:forget-transfer', (_event, jobId: string) => {
+    if (typeof jobId !== 'string' || !/^[A-Za-z0-9._-]{1,120}$/.test(jobId)) throw new Error('Job de transferência inválido.');
+    return fileTransferSession?.forget(jobId) ?? false;
+  });
+  ipcMain.handle('shared:consume-transfer', (_event, jobId: string) => {
+    if (typeof jobId !== 'string' || !/^[A-Za-z0-9._-]{1,120}$/.test(jobId)) throw new Error('Job de transferência inválido.');
+    return fileTransferSession?.consume(jobId) ?? false;
+  });
+  ipcMain.handle('shared:revoke-directory', () => {
+    selectedSharedRoot = null;
+    listedSharedPaths = new Set<string>();
+  });
+  ipcMain.handle('shared:send-file', async (_event, request: { relativePath: string; toParticipantId: string }) => {
+    if (!fileTransferSession || !selectedSharedRoot) throw new Error('Nenhum diretório compartilhado foi autorizado nesta sessão.');
+    if (!request || typeof request.relativePath !== 'string' || typeof request.toParticipantId !== 'string') throw new Error('Solicitação de transferência inválida.');
+    if (!listedSharedPaths.has(request.relativePath)) throw new Error('Liste o arquivo autorizado antes de enviá-lo.');
+    const participant = presence.getState().participants.find((item) => item.participantId === request.toParticipantId);
+    if (!participant || participant.isLocal || participant.roomId !== presence.getState().roomId || !participant.address || !participant.fileTransferPort) {
+      throw new Error('Participante sem endpoint de arquivos anunciado ou fora da sala.');
+    }
+    return fileTransferSession.startSendFile(selectedSharedRoot, request.relativePath, {
+      participantId: participant.participantId,
+      address: participant.address,
+      port: participant.fileTransferPort,
+    });
+  });
+  ipcMain.handle('shared:cancel-transfer', (_event, jobId: string) => {
+    if (typeof jobId !== 'string' || !/^[A-Za-z0-9._-]{1,120}$/.test(jobId)) throw new Error('Job de transferência inválido.');
+    return fileTransferSession?.cancelSend(jobId) ?? false;
+  });
 }
 
 app.whenReady().then(() => {
@@ -146,6 +215,9 @@ app.on('before-quit', (event) => {
   shutdownStarted = true;
   tests.stopAll();
   const cleanup = async (): Promise<void> => {
+    const session = fileTransferSession;
+    fileTransferSession = null;
+    await session?.stopTransport();
     await presence.stop();
     await wanHost.stop();
     if (host.getState().active) await host.stop();
@@ -203,6 +275,7 @@ async function listSharedDirectory(root: string): Promise<import('../../src/type
     }
   }
   await walk(root, 0);
+  listedSharedPaths = new Set(out.filter((entry) => !entry.isDirectory && !entry.isSymbolicLink).map((entry) => entry.relativePath));
   return out;
 }
 

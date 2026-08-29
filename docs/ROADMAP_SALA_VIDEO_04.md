@@ -544,3 +544,108 @@ A tentativa anterior de M2 atingiu o limite de saída antes de produzir entrega 
 ### Próximo passo permitido
 
 - Integrar `FileTransferSession` ao processo Electron e à aba Arquivos por IPC, mantendo o destino temporário controlado e exibindo estados honestos. Depois executar envio, recebimento, cancelamento e limpeza em duas máquinas; até essa evidência, M3 permanece **PENDENTE**.
+
+### Registro de M3 — Estado de recebimentos exposto por IPC/UI (CONCLUÍDO; marco [ ])
+
+**Data:** 2026-08-29 09:03 (BRT) · **Executado por:** Codex · **Workspace:** `C:\Projetos\reuni`.
+
+- `electron/main/index.ts` agora cria uma `FileTransferSession` após iniciar a presença da sala, usando uma raiz temporária definida pelo processo principal, e expõe consultas/remoção de registros por `shared:list-transfers` e `shared:forget-transfer`.
+- `electron/preload/index.ts` e `src/types/network.ts` adicionam a API tipada de fotografias de transferência; eventos `file-transfer` propagam progresso e estados sem aceitar caminho de destino do renderer.
+- `src/App.tsx` passou a consultar os recebimentos na aba Arquivos, atualizar a lista, exibir estado/progresso/caminho persistido e remover o registro apenas após estado terminal. A interface informa que o transporte remoto ainda não foi validado.
+- Evidência: `npm test -- --run` passou com **137 testes em 20 arquivos**; `npm run build` passou com `tsc` + `vite build` em **21 módulos**; `git diff --check` não apontou erros de whitespace (somente avisos normais LF/CRLF).
+- Limitação: a sessão ainda não é alimentada por um socket TCP iniciado/anunciado no ciclo de presença; portanto não há envio/recebimento remoto nem validação entre máquinas nesta fatia.
+- Risco: manter `shared:forget-transfer` como descarte de estado, não como limpeza automática de arquivo persistido, até existir confirmação explícita de consumo e política de retenção.
+
+### Próximo passo permitido
+
+- Integrar `LanFileTransferTransport` ao ciclo de presença/sessão com porta e autorização de participante, mantendo a raiz temporária controlada. Depois validar envio, recebimento, progresso, cancelamento e limpeza em duas máquinas; até essa evidência, M3 permanece **PENDENTE**.
+
+### Registro de M3 — Listener TCP anunciado na presença (CONCLUÍDO; marco [ ])
+
+**Data:** 2026-08-29 09:11 (BRT) · **Executado por:** Codex · **Workspace:** `C:\Projetos\reuni`.
+
+- `FileTransferSession` agora pode iniciar/parar um `LanFileTransferTransport` controlado, encaminhando frames recebidos ao receptor e expondo a porta efetiva escutada.
+- `PresenceMessage` e `PresenceParticipant` passam a aceitar `fileTransferPort`; `PresenceManager.setFileTransferPort` reanuncia a presença somente depois de o listener TCP estar ativo. O processo principal cria/encerra esse listener junto da presença e registra erros de transporte.
+- A aba Arquivos continua mostrando somente snapshots por IPC/UI e sem aceitar caminho de destino do renderer. Nenhum participante, recebimento ou conectividade é marcado como real sem frames observados.
+- `tests/fileTransferSession.test.ts`, `tests/protocol.test.ts` e `tests/presence.test.ts` cobrem listener efêmero, porta anunciada e rejeição de porta inválida.
+- Evidência: `npm test -- --run` passou com **139 testes em 20 arquivos**; `npm run build` passou com `tsc` + `vite build` em **21 módulos**; `git diff --check` não apontou erros de whitespace (somente avisos normais LF/CRLF).
+- Limitação: ainda não existe ação de envio na UI nem autorização/seleção de participante para iniciar um envio; o listener usa loopback nos testes e não comprova LAN entre máquinas.
+- Risco: a porta anunciada só deve ser usada após validação de sala, identidade, endereço e autorização do participante; não tratar a porta como prova de conexão ou de transferência.
+
+### Próximo passo permitido
+
+- Adicionar o contrato de envio controlado para um participante descoberto, usando arquivo já listado e limites atuais, e exercitar o fluxo local ponta a ponta. Depois validar em duas máquinas, incluindo cancelamento e limpeza; até essa evidência, M3 permanece **PENDENTE**.
+
+### Registro de M3 — Envio controlado de arquivo listado (CONCLUÍDO; marco [ ])
+
+**Data:** 2026-08-29 09:21 (BRT) · **Executado por:** Codex · **Workspace:** `C:\Projetos\reuni`.
+
+- `FileTransferSession.sendFile` agora lê somente um arquivo regular já validado dentro da raiz compartilhada, cria manifesto/blocos limitados e envia ao endpoint anunciado do participante via `LanFileTransferTransport`. Caminhos absolutos, diretórios, links simbólicos, nomes inválidos, tamanhos acima do limite e destinos iguais são rejeitados.
+- O processo principal mantém a raiz escolhida pelo seletor, exige que o arquivo tenha sido listado nesta sessão, resolve o participante pela presença real e usa somente o `fileTransferPort` anunciado; revogar o diretório invalida a raiz e a lista de arquivos.
+- A aba Arquivos ganhou seleção de participante descoberto e ação explícita de envio por arquivo. O estado do envio permanece visível, mas não é apresentado como prova de LAN sem validação externa.
+- `tests/fileTransferSession.test.ts` cobre envio ponta a ponta em loopback entre sessões, incluindo persistência no receptor; protocolo e presença cobrem a porta anunciada.
+- Evidência: `npm test -- --run` passou com **140 testes em 20 arquivos**; `npm run build` passou com `tsc` + `vite build` em **21 módulos**; `git diff --check` não apontou erros de whitespace (somente avisos normais LF/CRLF).
+- Limitação: o teste ponta a ponta usa `127.0.0.1`; não comprova duas máquinas, autorização física de participante, firewall, cancelamento físico ou limpeza após consumo.
+- Risco: o endpoint deve continuar vindo exclusivamente da presença da mesma sala; não aceitar endereço/porta fornecidos pela UI e não remover arquivo persistido automaticamente ao descartar o registro.
+
+### Próximo passo permitido
+
+- Validar o fluxo em duas máquinas na mesma LAN, registrando descoberta, envio, recebimento, progresso, cancelamento e limpeza. Se essa validação ficar indisponível, o desenvolvimento independente pode seguir para hardening/documentação de M3, mas o marco permanece **PENDENTE** até evidência real.
+
+### Registro de M3 — Envio assíncrono e cancelável (CONCLUÍDO; marco [ ])
+
+**Data:** 2026-08-29 09:29 (BRT) · **Executado por:** Codex · **Workspace:** `C:\Projetos\reuni`.
+
+- `FileTransferSession` agora separa preparação e execução do envio: `startSendFile` retorna o job em estado `sending`, emite progresso, `waitForSend` aguarda o estado terminal e `cancelSend` usa `AbortController` para interromper a operação. `stopTransport` também cancela envios ativos.
+- A API IPC/preload adiciona `shared:cancel-transfer`; a aba Arquivos exibe o botão **Cancelar** durante o envio e mantém estados terminais para consulta/revisão.
+- O teste ponta a ponta foi ajustado para validar o fluxo assíncrono: job `sending` → `completed` e persistência no receptor.
+- Evidência: `npm test -- --run` passou com **140 testes em 20 arquivos**; `npm run build` passou com `tsc` + `vite build` em **21 módulos**; `git diff --check` não apontou erros de whitespace (somente avisos normais LF/CRLF).
+- Limitação: a interrupção foi validada no contrato local; não houve cancelamento entre duas máquinas, nem confirmação de limpeza de arquivos após consumo.
+- Risco: cancelar deve remover o job da lista somente após o socket encerrar; a limpeza do arquivo persistido continua separada e explícita para evitar perda de dados.
+
+### Próximo passo permitido
+
+- Adicionar política explícita de limpeza/consumo para temporários concluídos e validar o fluxo completo em duas máquinas na mesma LAN. M3 permanece **PENDENTE** até a evidência física; não avançar para M4 enquanto esse marco estiver pendente.
+
+### Registro de M3 — Consumo explícito e limpeza controlada (CONCLUÍDO; marco [ ])
+
+**Data:** 2026-08-29 09:39 (BRT) · **Executado por:** Codex · **Workspace:** `C:\Projetos\reuni`.
+
+- `FileTransferSession.consume` agora permite consumir somente um recebimento `completed` com arquivo persistido sob a raiz temporária controlada; verifica confinamento, arquivo regular e remove o arquivo e eventual fragmento `.part` antes de esquecer o registro.
+- A API IPC/preload e a aba Arquivos expõem a ação explícita **Consumir e limpar**. O renderer não fornece caminho: envia apenas o `jobId` validado pelo processo principal.
+- `tests/fileTransferSession.test.ts` cobre a limpeza do arquivo persistido no recebimento unitário e no fluxo ponta a ponta local.
+- Evidência: `npm test -- --run tests/fileTransferSession.test.ts` passou com **4 testes**; suíte completa passou com **140 testes em 20 arquivos**; `npm run build` passou com `tsc` + `vite build` em **21 módulos**; `git diff --check` não apontou erros de whitespace (somente avisos normais LF/CRLF).
+- Limitação: limpeza, envio e recebimento continuam validados somente em loopback/local; não houve evidência em duas máquinas, nem validação física de LAN, firewall ou cancelamento remoto.
+- Risco: consumo é deliberado e destrutivo para o arquivo temporário recebido; o registro só desaparece após a remoção bem-sucedida, preservando o arquivo em caso de falha.
+
+### Próximo passo permitido
+
+- Validar em duas máquinas na mesma LAN o fluxo completo de descoberta, envio, recebimento, progresso, cancelamento e consumo/limpeza. Até essa evidência física, M3 permanece **PENDENTE** e M4 não deve iniciar.
+
+### Registro de M3 — Hardening do contrato de consumo (CONCLUÍDO; marco [ ])
+
+**Data:** 2026-08-29 09:47 (BRT) · **Executado por:** Codex · **Workspace:** `C:\Projetos\reuni`.
+
+- `tests/fileTransferSession.test.ts` agora confirma que o consumo remove também um fragmento `.part` remanescente e que um snapshot de envio do remetente não pode ser consumido nem apagar o arquivo de origem.
+- A regra permanece deliberada: somente o recebimento persistido, concluído e localizado sob a raiz temporária controlada pode ser limpo pela ação explícita da aba Arquivos.
+- Evidência: teste focado passou com **4 testes**; suíte completa passou com **140 testes em 20 arquivos**; `npm run build` passou com `tsc` + `vite build` em **21 módulos**; `git diff --check` não apontou erros de whitespace (somente avisos normais LF/CRLF).
+- Limitação: os testes continuam locais/loopback e não demonstram presença, firewall, progresso, cancelamento ou limpeza entre duas máquinas.
+- Risco: não usar `Remover registro` como sinônimo de consumo; o arquivo só deve ser apagado pela ação **Consumir e limpar** após recebimento concluído.
+
+### Próximo passo permitido
+
+- Validar o fluxo completo em duas máquinas na mesma LAN, registrando descoberta, envio, recebimento, progresso, cancelamento e consumo/limpeza. Até a evidência física, M3 permanece **PENDENTE** e M4 não deve iniciar.
+
+### Registro de M3 — Runbook para validação física EXP-004 (CONCLUÍDO; marco [ ])
+
+**Data:** 2026-08-29 09:54 (BRT) · **Executado por:** Codex · **Workspace:** `C:\Projetos\reuni`.
+
+- Criado `docs/EXP-004_TRANSFERENCIA_LAN.md` com preparação para dois computadores, uso do mesmo `roomId`, seleção explícita de pasta/arquivo, registro de presença e porta anunciada, envio, progresso, cancelamento, recebimento, consumo e limpeza.
+- O runbook exige preencher somente dados observados e mantém **PENDENTE** quando não houver uma segunda máquina; loopback, listener ativo e porta anunciada não são tratados como prova de conectividade.
+- Evidência: arquivo presente no checkout; `git diff --check` sem erros de whitespace (avisos normais LF/CRLF). A suíte e o build permanecem verdes após a última alteração de testes: **140 testes em 20 arquivos** e **21 módulos**.
+- Limitação: o experimento ainda não foi executado; não há resultado real de LAN, firewall, cancelamento remoto ou limpeza entre máquinas.
+- Risco: registros sem IPv4, participante, horários e estados observados não podem ser usados como evidência do M3.
+
+### Próximo passo permitido
+
+- Executar o EXP-004 entre duas máquinas na mesma LAN e preencher o registro real. Até essa evidência física, M3 permanece **PENDENTE** e M4 não deve iniciar.

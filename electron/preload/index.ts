@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   ExportResult,
+  FileTransferSnapshot,
   HostOptions,
   HostState,
   LogEntry,
@@ -41,6 +42,12 @@ const api: P2PApi = {
   exportWanReport: () => ipcRenderer.invoke('wan:export') as Promise<ExportResult>,
   selectSharedDirectory: () => ipcRenderer.invoke('shared:select-directory') as Promise<string | null>,
   listSharedDirectory: (rootPath: string) => ipcRenderer.invoke('shared:list-directory', rootPath) as Promise<RawFileEntry[]>,
+  getFileTransferSnapshots: () => ipcRenderer.invoke('shared:list-transfers') as Promise<FileTransferSnapshot[]>,
+  forgetFileTransfer: (jobId: string) => ipcRenderer.invoke('shared:forget-transfer', jobId) as Promise<boolean>,
+  consumeFileTransfer: (jobId: string) => ipcRenderer.invoke('shared:consume-transfer', jobId) as Promise<boolean>,
+  sendSharedFile: (relativePath: string, toParticipantId: string) => ipcRenderer.invoke('shared:send-file', { relativePath, toParticipantId }) as Promise<FileTransferSnapshot>,
+  cancelFileTransfer: (jobId: string) => ipcRenderer.invoke('shared:cancel-transfer', jobId) as Promise<boolean>,
+  revokeSharedDirectory: () => ipcRenderer.invoke('shared:revoke-directory') as Promise<void>,
   onNetworkEvent: (listener: (event: NetworkEvent) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, data: NetworkEvent): void => listener(data);
     ipcRenderer.on('network:event', handler);

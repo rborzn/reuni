@@ -49,6 +49,7 @@ export interface PresenceParticipant {
   address?: string;
   presencePort?: number;
   signalPort?: number;
+  fileTransferPort?: number;
   lastSeenAt: string;
   isLocal: boolean;
 }
@@ -196,6 +197,7 @@ export interface LogEntry {
 export type NetworkEvent =
   | { type: 'host-state'; payload: HostState }
   | { type: 'presence-state'; payload: PresenceState }
+  | { type: 'file-transfer'; payload: FileTransferSnapshot }
   | { type: 'log'; payload: LogEntry }
   | { type: 'test-progress'; payload: TestStats }
   | { type: 'test-complete'; payload: TestReport }
@@ -212,6 +214,17 @@ export interface RawFileEntry {
   size: number;
   isDirectory: boolean;
   isSymbolicLink: boolean;
+}
+
+export type FileTransferStatus = 'sending' | 'receiving' | 'persisting' | 'completed' | 'cancelled' | 'failed';
+
+export interface FileTransferSnapshot {
+  jobId: string;
+  status: FileTransferStatus;
+  progress: number;
+  path?: string;
+  bytes?: number;
+  error?: string;
 }
 
 export interface P2PApi {
@@ -238,5 +251,11 @@ export interface P2PApi {
   exportWanReport(): Promise<ExportResult>;
   selectSharedDirectory(): Promise<string | null>;
   listSharedDirectory(rootPath: string): Promise<RawFileEntry[]>;
+  getFileTransferSnapshots(): Promise<FileTransferSnapshot[]>;
+  forgetFileTransfer(jobId: string): Promise<boolean>;
+  consumeFileTransfer(jobId: string): Promise<boolean>;
+  sendSharedFile(relativePath: string, toParticipantId: string): Promise<FileTransferSnapshot>;
+  cancelFileTransfer(jobId: string): Promise<boolean>;
+  revokeSharedDirectory(): Promise<void>;
   onNetworkEvent(listener: (event: NetworkEvent) => void): () => void;
 }

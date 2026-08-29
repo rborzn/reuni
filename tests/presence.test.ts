@@ -34,6 +34,17 @@ describe('presença LAN', () => {
     expect(registry.list(1_000)[0]?.signalPort).toBe(45823);
   });
 
+  it('preserva a porta de arquivos anunciada pelo participante', () => {
+    const registry = new PresenceRegistry();
+    const message = parsePresenceMessage(JSON.stringify({
+      type: 'presence', version: 1, status: 'online', roomId: 'sala-local', participantId: 'p-1',
+      displayName: 'Notebook', timestamp: 1_000, ttlMs: 9_000, fileTransferPort: 45824,
+    }));
+    expect(message).not.toBeNull();
+    registry.upsert(message!, '192.168.1.20', 45822, 1_000);
+    expect(registry.list(1_000)[0]?.fileTransferPort).toBe(45824);
+  });
+
   it('remove imediatamente um participante que anuncia saída', () => {
     const registry = new PresenceRegistry();
     const online = parsePresenceMessage(JSON.stringify({

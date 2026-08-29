@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   HostState,
+  FileTransferSnapshot,
   LogEntry,
   NetworkAddress,
   NetworkProtocol,
@@ -54,6 +55,7 @@ function App() {
   const [authorizedDir, setAuthorizedDir] = useState<AuthorizedDirectory | null>(null);
   const [sharedEntries, setSharedEntries] = useState<SharedEntry[]>([]);
   const [sharedRejections, setSharedRejections] = useState<EntryRejection[]>([]);
+  const [fileTransfers, setFileTransfers] = useState<FileTransferSnapshot[]>([]);
   const [sharedError, setSharedError] = useState('');
   const [scanning, setScanning] = useState(false);
   const localStore = useMemo(() => createLocalStorageBackedStore(), []);
@@ -111,6 +113,7 @@ function App() {
         }
       })
       .catch((reason: unknown) => setError(messageOf(reason)));
+    void window.p2p.getFileTransferSnapshots().then(setFileTransfers).catch((reason: unknown) => setNotice(`Recebimentos locais indisponíveis agora: ${messageOf(reason)}`));
     void Promise.all([window.p2p.listWanInterfaces(), window.p2p.getWanState()])
       .then(([interfaces, wanState]) => {
         if (!mounted) return;
@@ -123,6 +126,9 @@ function App() {
     const unsubscribe = window.p2p.onNetworkEvent((event) => {
       if (event.type === 'host-state') setHost(event.payload);
       if (event.type === 'presence-state') setPresence(event.payload);
+      if (event.type === 'file-transfer') {
+        setFileTransfers((current) => [...current.filter((item) => item.jobId !== event.payload.jobId), event.payload]);
+      }
       if (event.type === 'log') setLogs((current) => [...current, event.payload]);
       if (event.type === 'test-progress') setStats(event.payload);
       if (event.type === 'test-complete') {
@@ -355,10 +361,27 @@ function App() {
     } catch (reason) { setError(messageOf(reason)); }
   }
 
-  function handleRevokeDirectory(): void {
+  async function handleRevokeDirectory(): Promise<void> {
+    if (typeof window.p2p !== 'undefined') await window.p2p.revokeSharedDirectory();
     configStore.revokeDirectory();
     setSharedEntries([]); setSharedRejections([]); setSharedError('');
     refreshLocal();
+  }
+
+  async function handleSendFile(relativePath: string, toParticipantId: string): Promise<void> {
+    if (typeof window.p2p === 'undefined') return;
+    setSharedError(''); setNotice('');
+    try {
+      const snapshot = await window.p2p.sendSharedFile(relativePath, toParticipantId);
+      setFileTransfers((current) => [...current.filter((item) => item.jobId !== snapshot.jobId), snapshot]);
+      setNotice(`Transferência preparada para ${toParticipantId}; acompanhe o progresso em Recebimentos locais.`);
+    } catch (reason) { setSharedError(messageOf(reason)); }
+  }
+
+  async function handleCancelTransfer(jobId: string): Promise<void> {
+    if (typeof window.p2p === 'undefined') return;
+    try { await window.p2p.cancelFileTransfer(jobId); }
+    catch (reason) { setSharedError(messageOf(reason)); }
   }
 
   async function handleListDirectory(): Promise<void> {
@@ -375,6 +398,29 @@ function App() {
     } finally {
       setScanning(false);
     }
+  }
+
+  async function handleRefreshTransfers(): Promise<void> {
+    if (typeof window.p2p === 'undefined') return;
+    try { setFileTransfers(await window.p2p.getFileTransferSnapshots()); }
+    catch (reason) { setSharedError(messageOf(reason)); }
+  }
+
+  async function handleForgetTransfer(jobId: string): Promise<void> {
+    if (typeof window.p2p === 'undefined') return;
+    try {
+      if (await window.p2p.forgetFileTransfer(jobId)) setFileTransfers((current) => current.filter((item) => item.jobId !== jobId));
+    } catch (reason) { setSharedError(messageOf(reason)); }
+  }
+
+  async function handleConsumeTransfer(jobId: string): Promise<void> {
+    if (typeof window.p2p === 'undefined') return;
+    try {
+      if (await window.p2p.consumeFileTransfer(jobId)) {
+        setFileTransfers((current) => current.filter((item) => item.jobId !== jobId));
+        setNotice('Recebimento consumido e arquivo temporário limpo.');
+      }
+    } catch (reason) { setSharedError(messageOf(reason)); }
   }
 
   async function toggleWanHost(): Promise<void> {
@@ -558,6 +604,13 @@ function App() {
         rejections={sharedRejections}
         scanning={scanning}
         error={sharedError}
+        transfers={fileTransfers}
+        transferTargets={presence.participants.filter((participant) => !participant.isLocal && participant.roomId === roomId)}
+        onSendFile={(relativePath, toParticipantId) => void handleSendFile(relativePath, toParticipantId)}
+        onCancelTransfer={(jobId) => void handleCancelTransfer(jobId)}
+        onRefreshTransfers={() => void handleRefreshTransfers()}
+        onForgetTransfer={(jobId) => void handleForgetTransfer(jobId)}
+        onConsumeTransfer={(jobId) => void handleConsumeTransfer(jobId)}
         available={typeof window.p2p !== 'undefined'}
       /> : activeTab === 'canais' ? <ChannelsSection
         roomName={rooms.find((room) => room.id === roomId)?.name ?? roomId}
@@ -1000,7 +1053,7 @@ function formatBytes(bytes: number): string {
 }
 
 function SharedFilesSection({
-  authorizedDir, onSelect, onRevoke, onList, entries, rejections, scanning, error, available,
+  authorizedDir, onSelect, onRevoke, onList, entries, rejections, scanning, error, transfers, transferTargets, onSendFile, onCancelTransfer, onRefreshTransfers, onForgetTransfer, onConsumeTransfer, available,
 }: {
   authorizedDir: AuthorizedDirectory | null;
   onSelect: () => void;
@@ -1010,13 +1063,22 @@ function SharedFilesSection({
   rejections: EntryRejection[];
   scanning: boolean;
   error: string;
+  transfers: FileTransferSnapshot[];
+  transferTargets: PresenceState['participants'];
+  onSendFile: (relativePath: string, toParticipantId: string) => void;
+  onCancelTransfer: (jobId: string) => void;
+  onRefreshTransfers: () => void;
+  onForgetTransfer: (jobId: string) => void;
+  onConsumeTransfer: (jobId: string) => void;
   available: boolean;
 }) {
+  const [transferTargetId, setTransferTargetId] = useState('');
+  const fileEntries = entries.filter((entry) => !entry.isDirectory);
   return <section className="empty-section files-section" aria-labelledby="files-title">
     <div className="empty-section-inner files-inner">
       <span className="empty-section-kicker">Arquivos compartilhados</span>
       <h1 id="files-title">Diretório autorizado</h1>
-      <p>Você escolhe explicitamente um diretório. A listagem mostra apenas o conteúdo controlado dentro dele; o sistema de arquivos inteiro não é exposto. Nenhuma transferência é feita neste marco.</p>
+      <p>Você escolhe explicitamente um diretório. A listagem mostra apenas o conteúdo controlado dentro dele; o sistema de arquivos inteiro não é exposto. Recebimentos usam uma área temporária controlada do aplicativo.</p>
       {!authorizedDir ? (
         <div className="room-empty compact"><span className="empty-avatar">+</span><strong>Nenhum diretório autorizado</strong><p>Selecione uma pasta para permitir a listagem local.</p></div>
       ) : (
@@ -1037,10 +1099,17 @@ function SharedFilesSection({
                 <li key={entry.relativePath} className={entry.isDirectory ? 'is-dir' : ''}>
                   <span className="files-name">{entry.relativePath}</span>
                   <small>{entry.isDirectory ? 'pasta' : formatBytes(entry.size)}</small>
+                  {!entry.isDirectory && transferTargets.length > 0 && <button className="ghost" disabled={!transferTargetId || !available} onClick={() => onSendFile(entry.relativePath, transferTargetId)}>Enviar</button>}
                 </li>
               ))}
             </ul>
           )}
+          {fileEntries.length > 0 && transferTargets.length > 0 && <label className="files-target">Participante destino
+            <select value={transferTargetId} onChange={(event) => setTransferTargetId(event.target.value)}>
+              <option value="">Selecione um participante</option>
+              {transferTargets.map((participant) => <option key={participant.participantId} value={participant.participantId}>{participant.displayName}</option>)}
+            </select>
+          </label>}
           {rejections.length > 0 && (
             <div className="files-rejections">
               <strong>{rejections.length} item(ns) não incluído(s) por limite ou segurança</strong>
@@ -1053,6 +1122,18 @@ function SharedFilesSection({
           )}
         </>
       )}
+      <div className="files-transfers">
+        <div className="section-heading"><div><span className="step">M3</span><h2>Transferências locais</h2></div><button className="ghost" onClick={onRefreshTransfers} disabled={!available}>Atualizar</button></div>
+        {transfers.length === 0 ? <p className="room-note">Nenhuma transferência registrada nesta sessão. O transporte remoto ainda não foi validado.</p> : (
+          <ul className="files-list">
+            {transfers.map((transfer) => <li key={transfer.jobId}>
+              <span className="files-name">{transfer.jobId}</span>
+              <small>{transfer.status} · {Math.round(transfer.progress * 100)}%{transfer.path ? ` · ${transfer.path}` : ''}</small>
+              {transfer.status === 'sending' ? <button className="ghost" onClick={() => onCancelTransfer(transfer.jobId)}>Cancelar</button> : transfer.status === 'completed' && transfer.path ? <button className="ghost" onClick={() => onConsumeTransfer(transfer.jobId)}>Consumir e limpar</button> : transfer.status !== 'receiving' && <button className="ghost" onClick={() => onForgetTransfer(transfer.jobId)}>Remover registro</button>}
+            </li>)}
+          </ul>
+        )}
+      </div>
       {!available && <small className="room-note">Seleção de diretório disponível no executável Electron; esta inspeção web não abre o seletor.</small>}
     </div>
   </section>;

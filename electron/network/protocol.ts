@@ -53,6 +53,7 @@ export interface PresenceMessage {
   timestamp: number;
   ttlMs: number;
   signalPort?: number;
+  fileTransferPort?: number;
 }
 
 export function normalizeIpAddress(input: string): string {
@@ -148,6 +149,7 @@ export function parsePresenceMessage(data: Buffer | string): PresenceMessage | n
       typeof candidate.timestamp === 'number' && Number.isFinite(candidate.timestamp) &&
       typeof candidate.ttlMs === 'number' && Number.isInteger(candidate.ttlMs) && candidate.ttlMs >= 3_000 && candidate.ttlMs <= 30_000
       && (candidate.signalPort === undefined || (Number.isInteger(candidate.signalPort) && candidate.signalPort >= 1 && candidate.signalPort <= 65_535))
+      && (candidate.fileTransferPort === undefined || (Number.isInteger(candidate.fileTransferPort) && candidate.fileTransferPort >= 1 && candidate.fileTransferPort <= 65_535))
     ) {
       return candidate as PresenceMessage;
     }
