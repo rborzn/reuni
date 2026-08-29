@@ -1,0 +1,733 @@
+# Arena — Opção A
+
+Arquivo consolidado para comparação. Os marcadores indicam o caminho original de cada arquivo.
+
+// ===== src/app/api/health/route.ts =====
+
+import { db } from "@/db";
+import { sql } from "drizzle-orm";
+
+
+export const dynamic = "force-dynamic";
+
+
+export async function GET() {
+  try {
+    await db.execute(sql`select 1`);
+    return Response.json({ ok: true });
+  } catch {
+    return Response.json({ ok: false }, { status: 500 });
+  }
+}
+
+
+
+// ===== src/app/api/meetings/route.ts =====
+
+import { db } from "@/db";
+import { meetingParticipants, meetingSignals } from "@/db/schema";
+import { and, eq, gt, lt } from "drizzle-orm";
+import { NextResponse } from "next/server";
+
+
+const PRESENCE_TTL_MS = 35_000;
+const SIGNAL_TTL_MS = 10 * 60_000;
+
+
+function cleanText(value: unknown, fallback = "") {
+  return typeof value === "string" ? value.trim() : fallback;
+}
+
+
+async function cleanupMeetingData() {
+  const now = Date.now();
+  await Promise.all([
+    db.delete(meetingParticipants).where(lt(meetingParticipants.lastSeenAt, new Date(now - PRESENCE_TTL_MS))),
+    db.delete(meetingSignals).where(lt(meetingSignals.createdAt, new Date(now - SIGNAL_TTL_MS))),
+  ]);
+}
+
+
+export async function GET(request: Request) {
+  await cleanupMeetingData();
+
+
+  const { searchParams } = new URL(request.url);
+  const roomId = cleanText(searchParams.get("roomId"), "sala-reuniao") || "sala-reuniao";
+  const peerId = cleanText(searchParams.get("peerId"));
+  const afterSignalId = Number(searchParams.get("afterSignalId") ?? "0");
+
+
+  const participants = await db
+    .select()
+    .from(meetingParticipants)
+    .where(eq(meetingParticipants.roomId, roomId));
+
+
+  const signals = peerId
+    ? await db
+        .select()
+        .from(meetingSignals)
+        .where(
+          and(
+            eq(meetingSignals.roomId, roomId),
+            eq(meetingSignals.toPeerId, peerId),
+            gt(meetingSignals.id, Number.isFinite(afterSignalId) ? afterSignalId : 0),
+          ),
+        )
+        .limit(100)
+    : [];
+
+
+  return NextResponse.json({ participants, signals });
+}
+
+
+export async function POST(request: Request) {
+  await cleanupMeetingData();
+
+
+  const body = (await request.json().catch(() => null)) as {
+    action?: unknown;
+    roomId?: unknown;
+    peerId?: unknown;
+    displayName?: unknown;
+    micOn?: unknown;
+    cameraOn?: unknown;
+    screenOn?: unknown;
+    toPeerId?: unknown;
+    kind?: unknown;
+    payload?: unknown;
+  } | null;
+
+
+  const action = cleanText(body?.action);
+  const roomId = cleanText(body?.roomId, "sala-reuniao") || "sala-reuniao";
+  const peerId = cleanText(body?.peerId);
+
+
+  if (!peerId) {
+    return NextResponse.json({ error: "peerId é obrigatório." }, { status: 400 });
+  }
+
+
+  if (action === "leave") {
+    await db.delete(meetingParticipants).where(eq(meetingParticipants.peerId, peerId));
+    return NextResponse.json({ ok: true });
+  }
+
+
+  if (action === "signal") {
+    const toPeerId = cleanText(body?.toPeerId);
+    const kind = cleanText(body?.kind);
+    if (!toPeerId || !kind || typeof body?.payload !== "object" || body.payload === null) {
+      return NextResponse.json({ error: "Sinal WebRTC inválido." }, { status: 400 });
+    }
+
+
+    const [signal] = await db
+      .insert(meetingSignals)
+      .values({ roomId, fromPeerId: peerId, toPeerId, kind, payload: body.payload })
+      .returning();
+
+
+    return NextResponse.json({ signal }, { status: 201 });
+  }
+
+
+  const displayName = cleanText(body?.displayName, "Convidado") || "Convidado";
+  const values = {
+    peerId,
+    roomId,
+    displayName: displayName.slice(0, 40),
+    micOn: body?.micOn !== false,
+    cameraOn: body?.cameraOn !== false,
+    screenOn: body?.screenOn === true,
+    lastSeenAt: new Date(),
+  };
+
+
+  await db
+    .insert(meetingParticipants)
+    .values(values)
+    .onConflictDoUpdate({
+      target: meetingParticipants.peerId,
+      set: {
+        roomId: values.roomId,
+        displayName: values.displayName,
+        micOn: values.micOn,
+        cameraOn: values.cameraOn,
+        screenOn: values.screenOn,
+        lastSeenAt: values.lastSeenAt,
+      },
+    });
+
+
+  return NextResponse.json({ ok: true });
+}
+
+
+
+// ===== src/app/api/messages/route.ts =====
+
+import { db } from "@/db";
+import { channels, messages } from "@/db/schema";
+import { ensureDefaultChannels } from "@/db/queries";
+import { asc, desc, eq, gt } from "drizzle-orm";
+import { NextResponse } from "next/server";
+
+
+const MAX_MESSAGE_LENGTH = 1200;
+
+
+function cleanText(value: unknown, fallback = "") {
+  return typeof value === "string" ? value.trim() : fallback;
+}
+
+
+export async function GET(request: Request) {
+  await ensureDefaultChannels();
+
+
+  const { searchParams } = new URL(request.url);
+  const channelId = cleanText(searchParams.get("channelId"), "geral") || "geral";
+  const after = Number(searchParams.get("after") ?? "0");
+
+
+  const rows = Number.isFinite(after) && after > 0
+    ? await db
+        .select()
+        .from(messages)
+        .where(gt(messages.id, after))
+        .orderBy(asc(messages.createdAt))
+        .limit(100)
+    : (
+        await db
+          .select()
+          .from(messages)
+          .where(eq(messages.channelId, channelId))
+          .orderBy(desc(messages.createdAt))
+          .limit(50)
+      ).reverse();
+
+
+  return NextResponse.json({ messages: rows.filter((message) => message.channelId === channelId) });
+}
+
+
+export async function POST(request: Request) {
+  await ensureDefaultChannels();
+
+
+  const body = (await request.json().catch(() => null)) as {
+    channelId?: unknown;
+    authorName?: unknown;
+    body?: unknown;
+  } | null;
+
+
+  const channelId = cleanText(body?.channelId, "geral") || "geral";
+  const authorName = cleanText(body?.authorName, "Convidado") || "Convidado";
+  const messageBody = cleanText(body?.body).slice(0, MAX_MESSAGE_LENGTH);
+
+
+  if (!messageBody) {
+    return NextResponse.json({ error: "A mensagem não pode ficar vazia." }, { status: 400 });
+  }
+
+
+  const [channel] = await db.select().from(channels).where(eq(channels.id, channelId)).limit(1);
+  if (!channel || channel.kind !== "text") {
+    return NextResponse.json({ error: "Canal de texto inválido." }, { status: 404 });
+  }
+
+
+  const [message] = await db
+    .insert(messages)
+    .values({ channelId, authorName: authorName.slice(0, 40), body: messageBody })
+    .returning();
+
+
+  return NextResponse.json({ message }, { status: 201 });
+}
+
+
+
+// ===== src/app/globals.css =====
+
+@import "tailwindcss";
+
+
+* {
+  box-sizing: border-box;
+}
+
+
+html {
+  color-scheme: dark;
+}
+
+
+body {
+  margin: 0;
+}
+
+
+::selection {
+  background: rgba(99, 102, 241, 0.55);
+  color: white;
+}
+
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.7);
+}
+
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+}
+
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
+}
+
+
+
+// ===== src/app/layout.tsx =====
+
+import type { Metadata } from "next";
+import type { ReactNode } from "react";
+import "./globals.css";
+
+
+export const metadata: Metadata = {
+  title: "Conecta Workspace",
+  description: "Chat, reuniões por vídeo/áudio e compartilhamento de tela em uma experiência colaborativa.",
+};
+
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <html lang="pt-BR">
+      <body className="bg-[#0b1020] text-slate-100 antialiased">{children}</body>
+    </html>
+  );
+}
+
+
+
+// ===== src/app/page.tsx =====
+
+import { getInitialWorkspace } from "@/db/queries";
+import WorkspaceClient from "./workspace-client";
+
+
+export const dynamic = "force-dynamic";
+
+
+export default async function HomePage() {
+  const workspace = await getInitialWorkspace();
+
+
+  return <WorkspaceClient channels={workspace.channels} initialMessages={workspace.initialMessages} stats={workspace.stats} />;
+}
+
+
+
+// ===== src/app/workspace-client.tsx =====
+
+"use client";
+
+
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+
+type Channel = {
+  id: string;
+  name: string;
+  kind: string;
+  description: string;
+};
+
+
+type ChatMessage = {
+  id: number;
+  channelId: string;
+  authorName: string;
+  body: string;
+  createdAt: string | Date;
+};
+
+
+type Participant = {
+  peerId: string;
+  roomId: string;
+  displayName: string;
+  micOn: boolean;
+  cameraOn: boolean;
+  screenOn: boolean;
+  lastSeenAt: string | Date;
+};
+
+
+type Signal = {
+  id: number;
+  fromPeerId: string;
+  toPeerId: string;
+  kind: string;
+  payload: RTCSessionDescriptionInit | RTCIceCandidateInit;
+};
+
+
+type Props = {
+  channels: Channel[];
+  initialMessages: ChatMessage[];
+  stats: { textChannels: number; meetingRooms: number };
+};
+
+
+type RemoteStream = {
+  peerId: string;
+  displayName: string;
+  stream: MediaStream;
+};
+
+
+const rtcConfig: RTCConfiguration = {
+  iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:global.stun.twilio.com:3478"] }],
+};
+
+
+function formatTime(value: string | Date) {
+  return new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" }).format(new Date(value));
+}
+
+
+function getStoredIdentity() {
+  if (typeof window === "undefined") {
+    return { peerId: "", displayName: "" };
+  }
+
+
+  const existingPeerId = window.localStorage.getItem("conecta.peerId");
+  const peerId = existingPeerId || crypto.randomUUID();
+  if (!existingPeerId) window.localStorage.setItem("conecta.peerId", peerId);
+
+
+  const displayName = window.localStorage.getItem("conecta.displayName") || `Pessoa ${peerId.slice(0, 4).toUpperCase()}`;
+  return { peerId, displayName };
+}
+
+// ===== src/db/index.ts =====
+
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
+
+
+const databaseUrl = process.env.DATABASE_URL;
+
+
+if (!databaseUrl) {
+  throw new Error("DATABASE_URL is required");
+}
+
+
+const globalForDb = globalThis as typeof globalThis & {
+  __arenaNextJsPostgresqlPool?: Pool;
+};
+
+
+export const pool =
+  globalForDb.__arenaNextJsPostgresqlPool ??
+  new Pool({
+    connectionString: databaseUrl,
+  });
+
+
+if (process.env.NODE_ENV !== "production") {
+  globalForDb.__arenaNextJsPostgresqlPool = pool;
+}
+
+
+export const db = drizzle(pool);
+
+
+
+// ===== src/db/queries.ts =====
+
+import { db } from "@/db";
+import { channels, messages } from "@/db/schema";
+import { asc, desc, eq } from "drizzle-orm";
+
+
+export const defaultChannels = [
+  {
+    id: "geral",
+    name: "geral",
+    kind: "text",
+    description: "Converse com toda a equipe em tempo real.",
+    sortOrder: 1,
+  },
+  {
+    id: "projetos",
+    name: "projetos",
+    kind: "text",
+    description: "Planejamento, tarefas e decisões importantes.",
+    sortOrder: 2,
+  },
+  {
+    id: "suporte",
+    name: "suporte",
+    kind: "text",
+    description: "Tire dúvidas e peça ajuda rapidamente.",
+    sortOrder: 3,
+  },
+  {
+    id: "sala-reuniao",
+    name: "Sala de Reunião",
+    kind: "voice",
+    description: "Áudio, vídeo e compartilhamento de tela por WebRTC.",
+    sortOrder: 10,
+  },
+  {
+    id: "standup",
+    name: "Daily Standup",
+    kind: "voice",
+    description: "Sala rápida para alinhamentos diários.",
+    sortOrder: 11,
+  },
+];
+
+
+export async function ensureDefaultChannels() {
+  await db.insert(channels).values(defaultChannels).onConflictDoNothing();
+}
+
+
+export async function getInitialWorkspace() {
+  await ensureDefaultChannels();
+
+
+  const channelRows = await db.select().from(channels).orderBy(asc(channels.sortOrder), asc(channels.name));
+  const [latestRows, statsRows] = await Promise.all([
+    db.select().from(messages).where(eq(messages.channelId, "geral")).orderBy(desc(messages.createdAt)).limit(25),
+    db.select({ id: channels.id, kind: channels.kind }).from(channels),
+  ]);
+
+
+  return {
+    channels: channelRows,
+    initialMessages: latestRows.reverse(),
+    stats: {
+      textChannels: statsRows.filter((item) => item.kind === "text").length,
+      meetingRooms: statsRows.filter((item) => item.kind === "voice").length,
+    },
+  };
+}
+
+
+
+// ===== src/db/schema.ts =====
+
+import { boolean, index, integer, jsonb, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
+
+
+export const channels = pgTable("channels", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  kind: text("kind").notNull().default("text"),
+  description: text("description").notNull().default(""),
+  sortOrder: integer("sort_order").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+
+export const messages = pgTable(
+  "messages",
+  {
+    id: serial("id").primaryKey(),
+    channelId: text("channel_id").notNull().references(() => channels.id, { onDelete: "cascade" }),
+    authorName: text("author_name").notNull(),
+    body: text("body").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("messages_channel_created_idx").on(table.channelId, table.createdAt)],
+);
+
+
+export const meetingParticipants = pgTable(
+  "meeting_participants",
+  {
+    peerId: text("peer_id").primaryKey(),
+    roomId: text("room_id").notNull(),
+    displayName: text("display_name").notNull(),
+    micOn: boolean("mic_on").notNull().default(true),
+    cameraOn: boolean("camera_on").notNull().default(true),
+    screenOn: boolean("screen_on").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("meeting_participants_room_idx").on(table.roomId, table.lastSeenAt)],
+);
+
+
+export const meetingSignals = pgTable(
+  "meeting_signals",
+  {
+    id: serial("id").primaryKey(),
+    roomId: text("room_id").notNull(),
+    fromPeerId: text("from_peer_id").notNull(),
+    toPeerId: text("to_peer_id").notNull(),
+    kind: text("kind").notNull(),
+    payload: jsonb("payload").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("meeting_signals_target_idx").on(table.roomId, table.toPeerId, table.id)],
+);
+
+
+
+// ===== drizzle.config.json =====
+
+{
+  "dialect": "postgresql",
+  "schema": "./src/db/schema.ts",
+  "dbCredentials": {
+    "url": "postgresql://postgres:postgres@127.0.0.1:5432/app_db"
+  }
+}
+
+
+
+// ===== eslint.config.mjs =====
+
+import { defineConfig, globalIgnores } from "eslint/config";
+import nextCoreWebVitals from "eslint-config-next/core-web-vitals";
+
+
+export default defineConfig([
+  // Keep the starter on the flat config export that actually runs under the pinned ESLint/Next toolchain.
+  ...nextCoreWebVitals,
+  globalIgnores([".next/**", "out/**", "build/**", "next-env.d.ts"]),
+]);
+
+
+
+// ===== next.config.ts =====
+
+import type { NextConfig } from "next";
+
+
+const nextConfig: NextConfig = {};
+
+
+export default nextConfig;
+
+
+
+// ===== package.json =====
+
+{
+  "name": "nextjs-postgresql-template",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "17.3.1",
+    "drizzle-orm": "0.45.2",
+    "next": "16.2.6",
+    "pg": "8.20.0",
+    "react": "19.2.6",
+    "react-dom": "19.2.6"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.1.17",
+    "@types/node": "22.19.15",
+    "@types/pg": "8.18.0",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "drizzle-kit": "0.31.10",
+    "eslint": "9.39.4",
+    "eslint-config-next": "16.2.6",
+    "postcss": "8.5.8",
+    "tailwindcss": "4.1.17",
+    "typescript": "5.9.3"
+  }
+}
+
+
+
+// ===== postcss.config.mjs =====
+
+const postcssConfig = {
+  plugins: {
+    "@tailwindcss/postcss": {},
+  },
+};
+
+
+export default postcssConfig;
+
+
+
+// ===== tsconfig.json =====
+
+{
+  "compilerOptions": {
+    "target": "ES2017",
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
+    "allowJs": false,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "incremental": true,
+    "baseUrl": ".",
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ]
+    },
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ]
+  },
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules"
+  ]
+}
+
+
+

@@ -1,0 +1,996 @@
+# Arena — Opção B
+
+Arquivo consolidado para comparação. Os marcadores indicam o caminho original de cada arquivo.
+
+// ===== src/app/api/auth/route.ts =====
+
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { users } from "@/db/schema";
+import { eq } from "drizzle-orm";
+
+
+const COLORS = ["#e74c3c","#e67e22","#f1c40f","#2ecc71","#1abc9c","#3498db","#9b59b6","#e91e63"];
+
+
+export async function POST(req: NextRequest) {
+  const { username } = await req.json();
+  if (!username || typeof username !== "string" || username.trim().length < 2) {
+    return NextResponse.json({ error: "Nome de usuário inválido" }, { status: 400 });
+  }
+
+
+  const name = username.trim().slice(0, 50);
+  const existing = await db.select().from(users).where(eq(users.username, name)).limit(1);
+
+
+  if (existing.length > 0) {
+    return NextResponse.json({ user: existing[0] });
+  }
+
+
+  const color = COLORS[Math.floor(Math.random() * COLORS.length)];
+  const [newUser] = await db.insert(users).values({ username: name, avatarColor: color }).returning();
+  return NextResponse.json({ user: newUser });
+}
+
+
+
+// ===== src/app/api/channels/route.ts =====
+
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { channels } from "@/db/schema";
+import { eq } from "drizzle-orm";
+
+
+export async function GET(req: NextRequest) {
+  const serverId = req.nextUrl.searchParams.get("serverId");
+  if (!serverId) return NextResponse.json({ error: "serverId required" }, { status: 400 });
+
+
+  const chs = await db
+    .select()
+    .from(channels)
+    .where(eq(channels.serverId, parseInt(serverId)));
+
+
+  return NextResponse.json({ channels: chs });
+}
+
+
+export async function POST(req: NextRequest) {
+  const { serverId, name, type } = await req.json();
+  if (!serverId || !name) {
+    return NextResponse.json({ error: "serverId and name required" }, { status: 400 });
+  }
+
+
+  const [ch] = await db
+    .insert(channels)
+    .values({
+      serverId,
+      name: name.slice(0, 100),
+      type: type || "text",
+    })
+    .returning();
+
+
+  return NextResponse.json({ channel: ch });
+}
+
+
+
+// ===== src/app/api/health/route.ts =====
+
+import { db } from "@/db";
+import { sql } from "drizzle-orm";
+
+
+export const dynamic = "force-dynamic";
+
+
+export async function GET() {
+  try {
+    await db.execute(sql`select 1`);
+    return Response.json({ ok: true });
+  } catch {
+    return Response.json({ ok: false }, { status: 500 });
+  }
+}
+
+
+
+// ===== src/app/api/members/route.ts =====
+
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { serverMembers, users } from "@/db/schema";
+import { eq } from "drizzle-orm";
+
+
+export async function GET(req: NextRequest) {
+  const serverId = req.nextUrl.searchParams.get("serverId");
+  if (!serverId) return NextResponse.json({ error: "serverId required" }, { status: 400 });
+
+
+  const members = await db
+    .select({
+      userId: users.id,
+      username: users.username,
+      avatarColor: users.avatarColor,
+    })
+    .from(serverMembers)
+    .innerJoin(users, eq(serverMembers.userId, users.id))
+    .where(eq(serverMembers.serverId, parseInt(serverId)));
+
+
+  return NextResponse.json({ members });
+}
+
+
+
+// ===== src/app/api/messages/route.ts =====
+
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { messages, users } from "@/db/schema";
+import { eq, desc, gt, and } from "drizzle-orm";
+
+
+export async function GET(req: NextRequest) {
+  const channelId = req.nextUrl.searchParams.get("channelId");
+  const after = req.nextUrl.searchParams.get("after");
+
+
+  if (!channelId) return NextResponse.json({ error: "channelId required" }, { status: 400 });
+
+
+  const conditions = [eq(messages.channelId, parseInt(channelId))];
+  if (after) {
+    conditions.push(gt(messages.id, parseInt(after)));
+  }
+
+
+  const msgs = await db
+    .select({
+      id: messages.id,
+      channelId: messages.channelId,
+      userId: messages.userId,
+      content: messages.content,
+      createdAt: messages.createdAt,
+      username: users.username,
+      avatarColor: users.avatarColor,
+    })
+    .from(messages)
+    .innerJoin(users, eq(messages.userId, users.id))
+    .where(after ? and(...conditions) : conditions[0])
+    .orderBy(desc(messages.id))
+    .limit(after ? 100 : 50);
+
+
+  return NextResponse.json({ messages: msgs.reverse() });
+}
+
+
+export async function POST(req: NextRequest) {
+  const { channelId, userId, content } = await req.json();
+  if (!channelId || !userId || !content) {
+    return NextResponse.json({ error: "channelId, userId, content required" }, { status: 400 });
+  }
+
+
+  const [msg] = await db
+    .insert(messages)
+    .values({ channelId, userId, content: content.slice(0, 2000) })
+    .returning();
+
+
+  const [fullMsg] = await db
+    .select({
+      id: messages.id,
+      channelId: messages.channelId,
+      userId: messages.userId,
+      content: messages.content,
+      createdAt: messages.createdAt,
+      username: users.username,
+      avatarColor: users.avatarColor,
+    })
+    .from(messages)
+    .innerJoin(users, eq(messages.userId, users.id))
+    .where(eq(messages.id, msg.id))
+    .limit(1);
+
+
+  return NextResponse.json({ message: fullMsg });
+}
+
+
+
+// ===== src/app/api/servers/join/route.ts =====
+
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { servers, serverMembers, channels } from "@/db/schema";
+import { eq } from "drizzle-orm";
+import { v4 as uuidv4 } from "uuid";
+
+
+export async function GET(req: NextRequest) {
+  const userId = req.nextUrl.searchParams.get("userId");
+  if (!userId) return NextResponse.json({ error: "userId required" }, { status: 400 });
+
+
+  const memberships = await db
+    .select({ serverId: serverMembers.serverId })
+    .from(serverMembers)
+    .where(eq(serverMembers.userId, parseInt(userId)));
+
+
+  if (memberships.length === 0) return NextResponse.json({ servers: [] });
+
+
+  const serverIds = memberships.map((m) => m.serverId);
+  const allServers = await db.select().from(servers);
+  const userServers = allServers.filter((s) => serverIds.includes(s.id));
+
+
+  return NextResponse.json({ servers: userServers });
+}
+
+
+export async function POST(req: NextRequest) {
+  const { name, iconEmoji, userId } = await req.json();
+  if (!name || !userId) {
+    return NextResponse.json({ error: "name and userId required" }, { status: 400 });
+  }
+
+
+  const inviteCode = uuidv4().slice(0, 8).toUpperCase();
+
+
+  const [server] = await db
+    .insert(servers)
+    .values({
+      name: name.slice(0, 100),
+      iconEmoji: iconEmoji || "💬",
+      ownerId: userId,
+      inviteCode,
+    })
+    .returning();
+
+
+  await db.insert(serverMembers).values({ serverId: server.id, userId });
+
+
+  await db.insert(channels).values([
+    { serverId: server.id, name: "geral", type: "text" },
+    { serverId: server.id, name: "Sala de Voz", type: "voice" },
+  ]);
+
+
+  return NextResponse.json({ server });
+}
+
+
+
+// ===== src/app/api/signaling/route.ts =====
+
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { webrtcSignals } from "@/db/schema";
+import { eq, and, lt } from "drizzle-orm";
+
+
+export async function GET(req: NextRequest) {
+  const userId = req.nextUrl.searchParams.get("userId");
+  const channelId = req.nextUrl.searchParams.get("channelId");
+  if (!userId || !channelId) {
+    return NextResponse.json({ error: "userId and channelId required" }, { status: 400 });
+  }
+
+
+  const signals = await db
+    .select()
+    .from(webrtcSignals)
+    .where(
+      and(
+        eq(webrtcSignals.toUserId, parseInt(userId)),
+        eq(webrtcSignals.channelId, parseInt(channelId)),
+        eq(webrtcSignals.consumed, false)
+      )
+    );
+
+
+  // Mark as consumed
+  if (signals.length > 0) {
+    const ids = signals.map((s) => s.id);
+    for (const id of ids) {
+      await db
+        .update(webrtcSignals)
+        .set({ consumed: true })
+        .where(eq(webrtcSignals.id, id));
+    }
+  }
+
+
+  // Clean up old signals (older than 60 seconds)
+  const oldTime = new Date(Date.now() - 60000);
+  await db
+    .delete(webrtcSignals)
+    .where(lt(webrtcSignals.createdAt, oldTime));
+
+
+  return NextResponse.json({ signals });
+}
+
+
+export async function POST(req: NextRequest) {
+  const { channelId, fromUserId, toUserId, signalType, signalData } = await req.json();
+  if (!channelId || !fromUserId || !toUserId || !signalType) {
+    return NextResponse.json({ error: "missing fields" }, { status: 400 });
+  }
+
+
+  await db.insert(webrtcSignals).values({
+    channelId,
+    fromUserId,
+    toUserId,
+    signalType,
+    signalData: signalData ? JSON.stringify(signalData) : null,
+  });
+
+
+  return NextResponse.json({ ok: true });
+}
+
+
+
+// ===== src/app/api/voice/route.ts =====
+
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { voiceParticipants, users } from "@/db/schema";
+import { eq, and, gt } from "drizzle-orm";
+
+
+export async function GET(req: NextRequest) {
+  const channelId = req.nextUrl.searchParams.get("channelId");
+  if (!channelId) return NextResponse.json({ error: "channelId required" }, { status: 400 });
+
+
+  // Clean up stale participants (no heartbeat in 10 seconds)
+  const staleTime = new Date(Date.now() - 10000);
+  const participants = await db
+    .select({
+      id: voiceParticipants.id,
+      channelId: voiceParticipants.channelId,
+      userId: voiceParticipants.userId,
+      lastHeartbeat: voiceParticipants.lastHeartbeat,
+      username: users.username,
+      avatarColor: users.avatarColor,
+    })
+    .from(voiceParticipants)
+    .innerJoin(users, eq(voiceParticipants.userId, users.id))
+    .where(
+      and(
+        eq(voiceParticipants.channelId, parseInt(channelId)),
+        gt(voiceParticipants.lastHeartbeat, staleTime)
+      )
+    );
+
+
+  return NextResponse.json({ participants });
+}
+
+
+export async function POST(req: NextRequest) {
+  const { channelId, userId, action } = await req.json();
+  if (!channelId || !userId || !action) {
+    return NextResponse.json({ error: "channelId, userId, action required" }, { status: 400 });
+  }
+
+
+  if (action === "join") {
+    // Remove from any other voice channels first
+    await db
+      .delete(voiceParticipants)
+      .where(eq(voiceParticipants.userId, userId));
+
+
+    await db.insert(voiceParticipants).values({ channelId, userId });
+    return NextResponse.json({ ok: true });
+  }
+
+
+  if (action === "leave") {
+    await db
+      .delete(voiceParticipants)
+      .where(
+        and(
+          eq(voiceParticipants.channelId, channelId),
+          eq(voiceParticipants.userId, userId)
+        )
+      );
+    return NextResponse.json({ ok: true });
+  }
+
+
+  if (action === "heartbeat") {
+    await db
+      .update(voiceParticipants)
+      .set({ lastHeartbeat: new Date() })
+      .where(
+        and(
+          eq(voiceParticipants.channelId, channelId),
+          eq(voiceParticipants.userId, userId)
+        )
+      );
+    return NextResponse.json({ ok: true });
+  }
+
+
+  return NextResponse.json({ error: "invalid action" }, { status: 400 });
+}
+
+
+
+// ===== src/app/chat/page.tsx =====
+
+"use client";
+
+
+import { useState, useEffect, useRef, useCallback } from "react";
+import { useRouter } from "next/navigation";
+
+
+interface User {
+  id: number;
+  username: string;
+  avatarColor: string;
+}
+interface Server {
+  id: number;
+  name: string;
+  iconEmoji: string;
+  inviteCode: string;
+  ownerId: number;
+}
+interface Channel {
+  id: number;
+  serverId: number;
+  name: string;
+  type: string;
+}
+interface Message {
+  id: number;
+  channelId: number;
+  userId: number;
+  content: string;
+  createdAt: string;
+  username: string;
+  avatarColor: string;
+}
+interface VoiceParticipant {
+  userId: number;
+  username: string;
+  avatarColor: string;
+}
+
+
+export default function ChatPage() {
+  const router = useRouter();
+  const [user, setUser] = useState<User | null>(null);
+  const [servers, setServers] = useState<Server[]>([]);
+  const [currentServer, setCurrentServer] = useState<Server | null>(null);
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [currentChannel, setCurrentChannel] = useState<Channel | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [members, setMembers] = useState<{ userId: number; username: string; avatarColor: string }[]>([]);
+  const [voiceParticipants, setVoiceParticipants] = useState<VoiceParticipant[]>([]);
+  const [messageInput, setMessageInput] = useState("");
+  const [showCreateServer, setShowCreateServer] = useState(false);
+  const [showJoinServer, setShowJoinServer] = useState(false);
+  const [showCreateChannel, setShowCreateChannel] = useState(false);
+  const [newServerName, setNewServerName] = useState("");
+  const [newServerEmoji, setNewServerEmoji] = useState("💬");
+  const [joinCode, setJoinCode] = useState("");
+  const [newChannelName, setNewChannelName] = useState("");
+  const [newChannelType, setNewChannelType] = useState("text");
+  const [inVoice, setInVoice] = useState(false);
+  const [voiceChannelId, setVoiceChannelId] = useState<number | null>(null);
+  const [micEnabled, setMicEnabled] = useState(true);
+  const [camEnabled, setCamEnabled] = useState(false);
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [showMembersSidebar, setShowMembersSidebar] = useState(true);
+
+
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const localVideoRef = useRef<HTMLVideoElement>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const peerConnectionsRef = useRef<Map<number, RTCPeerConnection>>(new Map());
+
+// ===== src/app/globals.css =====
+
+@import "tailwindcss";
+
+
+:root {
+  --dc-dark: #1e1f22;
+  --dc-darker: #111214;
+  --dc-sidebar: #2b2d31;
+  --dc-channel: #313338;
+  --dc-hover: #35373c;
+  --dc-text: #dbdee1;
+  --dc-muted: #949ba4;
+  --dc-accent: #5865f2;
+  --dc-accent-hover: #4752c4;
+  --dc-green: #23a559;
+  --dc-red: #ed4245;
+  --dc-yellow: #fee75c;
+}
+
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #1e1f22 transparent;
+}
+
+
+body {
+  background: var(--dc-channel);
+  color: var(--dc-text);
+  font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+
+.fade-in {
+  animation: fadeIn 0.2s ease-out;
+}
+
+
+@keyframes pulse-ring {
+  0% { transform: scale(0.9); opacity: 1; }
+  100% { transform: scale(1.3); opacity: 0; }
+}
+
+
+.pulse-ring {
+  animation: pulse-ring 1.5s infinite;
+}
+
+
+@keyframes slideUp {
+  from { opacity: 0; transform: translateY(20px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+
+.slide-up {
+  animation: slideUp 0.3s ease-out;
+}
+
+
+
+// ===== src/app/layout.tsx =====
+
+import type { Metadata } from "next";
+import type { ReactNode } from "react";
+import "./globals.css";
+
+
+export const metadata: Metadata = {
+  title: "Concord – Chat, Voz & Vídeo",
+  description: "Plataforma de comunicação com chat, chamadas de voz/vídeo e compartilhamento de tela.",
+};
+
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <html lang="pt-BR">
+      <body className="antialiased">{children}</body>
+    </html>
+  );
+}
+
+
+
+// ===== src/app/page.tsx =====
+
+"use client";
+
+
+import { useState } from "react";
+import { useRouter } from "next/navigation";
+
+
+export default function LoginPage() {
+  const [username, setUsername] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const router = useRouter();
+
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!username.trim() || username.trim().length < 2) {
+      setError("Nome de usuário deve ter pelo menos 2 caracteres");
+      return;
+    }
+    setLoading(true);
+    setError("");
+
+
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: username.trim() }),
+      });
+      const data = await res.json();
+      if (data.error) {
+        setError(data.error);
+        return;
+      }
+      localStorage.setItem("user", JSON.stringify(data.user));
+      router.push("/chat");
+    } catch {
+      setError("Erro ao conectar");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+
+  return (
+    <div className="min-h-screen flex items-center justify-center" style={{ background: "linear-gradient(135deg, #5865f2 0%, #3a1c71 50%, #1e1f22 100%)" }}>
+      <div className="slide-up w-full max-w-md mx-4">
+        <div className="text-center mb-8">
+          <div className="text-6xl mb-4">💬</div>
+          <h1 className="text-4xl font-black text-white tracking-tight">Concord</h1>
+          <p className="text-white/70 mt-2 text-lg">Chat, Voz & Vídeo</p>
+        </div>
+
+
+        <div className="rounded-2xl p-8 shadow-2xl" style={{ background: "#2b2d31" }}>
+          <h2 className="text-xl font-bold text-white text-center mb-2">Bem-vindo de volta!</h2>
+          <p className="text-center mb-6" style={{ color: "#949ba4" }}>
+            Escolha um nome de usuário para entrar
+          </p>
+
+
+          <form onSubmit={handleLogin}>
+            <label className="block text-xs font-bold uppercase tracking-wide mb-2" style={{ color: "#b5bac1" }}>
+              Nome de Usuário
+            </label>
+            <input
+              type="text"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="Digite seu nome..."
+              maxLength={50}
+              className="w-full px-4 py-3 rounded-lg text-white placeholder-gray-500 focus:outline-none focus:ring-2 transition-all"
+              style={{
+                background: "#1e1f22",
+              }}
+              autoFocus
+            />
+
+
+            {error && (
+              <p className="text-red-400 text-sm mt-2">{error}</p>
+            )}
+
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full mt-4 py-3 rounded-lg font-semibold text-white transition-all hover:opacity-90 disabled:opacity-50"
+              style={{ background: "#5865f2" }}
+            >
+              {loading ? (
+                <span className="flex items-center justify-center gap-2">
+                  <svg className="animate-spin h-5 w-5" viewBox="0 0 24 24">
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                  </svg>
+                  Entrando...
+                </span>
+              ) : (
+                "Entrar"
+              )}
+            </button>
+          </form>
+        </div>
+
+
+        <p className="text-center text-white/40 text-sm mt-6">
+          Converse por texto • Faça chamadas de voz e vídeo • Compartilhe sua tela
+        </p>
+      </div>
+    </div>
+  );
+}
+
+
+
+// ===== src/db/index.ts =====
+
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
+
+
+const databaseUrl = process.env.DATABASE_URL;
+
+
+if (!databaseUrl) {
+  throw new Error("DATABASE_URL is required");
+}
+
+
+const globalForDb = globalThis as typeof globalThis & {
+  __arenaNextJsPostgresqlPool?: Pool;
+};
+
+
+export const pool =
+  globalForDb.__arenaNextJsPostgresqlPool ??
+  new Pool({
+    connectionString: databaseUrl,
+  });
+
+
+if (process.env.NODE_ENV !== "production") {
+  globalForDb.__arenaNextJsPostgresqlPool = pool;
+}
+
+
+export const db = drizzle(pool);
+
+
+
+// ===== src/db/schema.ts =====
+
+import {
+  pgTable,
+  serial,
+  varchar,
+  text,
+  integer,
+  boolean,
+  timestamp,
+} from "drizzle-orm/pg-core";
+
+
+export const users = pgTable("users", {
+  id: serial("id").primaryKey(),
+  username: varchar("username", { length: 50 }).notNull().unique(),
+  avatarColor: varchar("avatar_color", { length: 7 }).notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+
+export const servers = pgTable("servers", {
+  id: serial("id").primaryKey(),
+  name: varchar("name", { length: 100 }).notNull(),
+  iconEmoji: varchar("icon_emoji", { length: 10 }).default("💬").notNull(),
+  ownerId: integer("owner_id")
+    .references(() => users.id)
+    .notNull(),
+  inviteCode: varchar("invite_code", { length: 20 }).notNull().unique(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+
+export const serverMembers = pgTable("server_members", {
+  id: serial("id").primaryKey(),
+  serverId: integer("server_id")
+    .references(() => servers.id, { onDelete: "cascade" })
+    .notNull(),
+  userId: integer("user_id")
+    .references(() => users.id, { onDelete: "cascade" })
+    .notNull(),
+  joinedAt: timestamp("joined_at").defaultNow().notNull(),
+});
+
+
+export const channels = pgTable("channels", {
+  id: serial("id").primaryKey(),
+  serverId: integer("server_id")
+    .references(() => servers.id, { onDelete: "cascade" })
+    .notNull(),
+  name: varchar("name", { length: 100 }).notNull(),
+  type: varchar("type", { length: 10 }).default("text").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+
+export const messages = pgTable("messages", {
+  id: serial("id").primaryKey(),
+  channelId: integer("channel_id")
+    .references(() => channels.id, { onDelete: "cascade" })
+    .notNull(),
+  userId: integer("user_id")
+    .references(() => users.id, { onDelete: "cascade" })
+    .notNull(),
+  content: text("content").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+
+export const webrtcSignals = pgTable("webrtc_signals", {
+  id: serial("id").primaryKey(),
+  channelId: integer("channel_id")
+    .references(() => channels.id, { onDelete: "cascade" })
+    .notNull(),
+  fromUserId: integer("from_user_id")
+    .references(() => users.id, { onDelete: "cascade" })
+    .notNull(),
+  toUserId: integer("to_user_id")
+    .references(() => users.id, { onDelete: "cascade" })
+    .notNull(),
+  signalType: varchar("signal_type", { length: 20 }).notNull(),
+  signalData: text("signal_data"),
+  consumed: boolean("consumed").default(false).notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+
+export const voiceParticipants = pgTable("voice_participants", {
+  id: serial("id").primaryKey(),
+  channelId: integer("channel_id")
+    .references(() => channels.id, { onDelete: "cascade" })
+    .notNull(),
+  userId: integer("user_id")
+    .references(() => users.id, { onDelete: "cascade" })
+    .notNull(),
+  lastHeartbeat: timestamp("last_heartbeat").defaultNow().notNull(),
+  joinedAt: timestamp("joined_at").defaultNow().notNull(),
+});
+
+
+
+// ===== drizzle.config.json =====
+
+{
+  "dialect": "postgresql",
+  "schema": "./src/db/schema.ts",
+  "dbCredentials": {
+    "url": "postgresql://postgres:postgres@127.0.0.1:5432/app_db"
+  }
+}
+
+
+
+// ===== eslint.config.mjs =====
+
+import { defineConfig, globalIgnores } from "eslint/config";
+import nextCoreWebVitals from "eslint-config-next/core-web-vitals";
+
+
+export default defineConfig([
+  // Keep the starter on the flat config export that actually runs under the pinned ESLint/Next toolchain.
+  ...nextCoreWebVitals,
+  globalIgnores([".next/**", "out/**", "build/**", "next-env.d.ts"]),
+]);
+
+
+
+// ===== next.config.ts =====
+
+import type { NextConfig } from "next";
+
+
+const nextConfig: NextConfig = {};
+
+
+export default nextConfig;
+
+
+
+// ===== package.json =====
+
+{
+  "name": "nextjs-postgresql-template",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@types/uuid": "^10.0.0",
+    "dotenv": "17.3.1",
+    "drizzle-orm": "0.45.2",
+    "next": "16.2.6",
+    "pg": "8.20.0",
+    "react": "19.2.6",
+    "react-dom": "19.2.6",
+    "uuid": "^14.0.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.1.17",
+    "@types/node": "22.19.15",
+    "@types/pg": "8.18.0",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "drizzle-kit": "0.31.10",
+    "eslint": "9.39.4",
+    "eslint-config-next": "16.2.6",
+    "postcss": "8.5.8",
+    "tailwindcss": "4.1.17",
+    "typescript": "5.9.3"
+  }
+}
+
+
+
+// ===== postcss.config.mjs =====
+
+const postcssConfig = {
+  plugins: {
+    "@tailwindcss/postcss": {},
+  },
+};
+
+
+export default postcssConfig;
+
+
+
+// ===== tsconfig.json =====
+
+{
+  "compilerOptions": {
+    "target": "ES2017",
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
+    "allowJs": false,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "incremental": true,
+    "baseUrl": ".",
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ]
+    },
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ]
+  },
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules"
+  ]
+}
+
+
+

@@ -1,0 +1,54 @@
+{
+  "name": "p2p-connectivity-lab",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Laboratório desktop para validar conectividade direta UDP/TCP em LAN, IPv6 global e IPv4 WAN via UPnP.",
+  "author": "P2P Connectivity Lab",
+  "main": "dist-electron/electron/main/index.js",
+  "scripts": {
+    "dev": "concurrently -k \"vite --host 127.0.0.1\" \"tsc -p tsconfig.electron.json --watch --preserveWatchOutput\" \"wait-on tcp:5173 file:dist-electron/electron/main/index.js && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
+    "build": "npm run clean && tsc -p tsconfig.electron.json && tsc --noEmit && vite build",
+    "start": "electron .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "clean": "rimraf dist dist-electron",
+    "package:win": "npm run build && electron-builder --win --x64"
+  },
+  "build": {
+    "appId": "local.p2pconnectivitylab.app",
+    "productName": "P2P Connectivity Lab",
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": "portable"
+    }
+  },
+  "dependencies": {
+    "default-gateway": "^7.2.2",
+    "fast-xml-parser": "^5.11.0"
+  },
+  "devDependencies": {
+    "@types/default-gateway": "^7.2.2",
+    "@types/node": "latest",
+    "@types/react": "latest",
+    "@types/react-dom": "latest",
+    "@vitejs/plugin-react": "latest",
+    "concurrently": "latest",
+    "cross-env": "latest",
+    "electron": "latest",
+    "electron-builder": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "rimraf": "latest",
+    "typescript": "latest",
+    "vite": "latest",
+    "vitest": "latest",
+    "wait-on": "latest"
+  }
+}
