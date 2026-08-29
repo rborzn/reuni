@@ -11,7 +11,7 @@
     "start": "electron .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "clean": "rimraf dist dist-electron",
+    "clean": "rimraf dist dist-electron/electron dist-electron/src",
     "package:win": "npm run build && electron-builder --win --x64"
   },
   "build": {

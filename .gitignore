@@ -144,3 +144,7 @@ vite.config.ts.timestamp-*
 
 # Electron build output
 dist-electron/
+!dist-electron/
+dist-electron/*
+!dist-electron/interno/
+!dist-electron/interno/**

@@ -9,6 +9,7 @@ import type {
   P2PApi,
   PresenceOptions,
   PresenceState,
+  RawFileEntry,
   TestOptions,
   TestReport,
   WanInterface,
@@ -38,6 +39,8 @@ const api: P2PApi = {
   stopWanHost: () => ipcRenderer.invoke('wan:stop') as Promise<WanState>,
   getWanState: () => ipcRenderer.invoke('wan:get-state') as Promise<WanState>,
   exportWanReport: () => ipcRenderer.invoke('wan:export') as Promise<ExportResult>,
+  selectSharedDirectory: () => ipcRenderer.invoke('shared:select-directory') as Promise<string | null>,
+  listSharedDirectory: (rootPath: string) => ipcRenderer.invoke('shared:list-directory', rootPath) as Promise<RawFileEntry[]>,
   onNetworkEvent: (listener: (event: NetworkEvent) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, data: NetworkEvent): void => listener(data);
     ipcRenderer.on('network:event', handler);

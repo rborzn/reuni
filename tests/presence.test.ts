@@ -2,7 +2,7 @@ import dgram from 'node:dgram';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LabLogger } from '../electron/network/logger';
 import { PresenceManager, PresenceRegistry } from '../electron/network/presence';
-import { parsePresenceMessage, serializePresenceMessage } from '../electron/network/protocol';
+import { parsePresenceMessage, serializeLanSignalMessage, serializePresenceMessage, type LanSignalMessage } from '../electron/network/protocol';
 
 const managers: PresenceManager[] = [];
 
@@ -21,6 +21,17 @@ describe('presença LAN', () => {
     registry.upsert(message!, '192.168.1.20', 45822, 1_000);
     expect(registry.list(10_000)).toHaveLength(1);
     expect(registry.list(10_001)).toHaveLength(0);
+  });
+
+  it('preserva a porta de sinalização anunciada pelo participante', () => {
+    const registry = new PresenceRegistry();
+    const message = parsePresenceMessage(JSON.stringify({
+      type: 'presence', version: 1, status: 'online', roomId: 'sala-local', participantId: 'p-1',
+      displayName: 'Notebook', timestamp: 1_000, ttlMs: 9_000, signalPort: 45823,
+    }));
+    expect(message).not.toBeNull();
+    registry.upsert(message!, '192.168.1.20', 45822, 1_000);
+    expect(registry.list(1_000)[0]?.signalPort).toBe(45823);
   });
 
   it('remove imediatamente um participante que anuncia saída', () => {
@@ -43,7 +54,8 @@ describe('presença LAN', () => {
       targets: () => [],
     });
     managers.push(manager);
-    await manager.start('sala-local', 'Computador A');
+    await manager.start('sala-local', 'Computador A', port + 1);
+    expect(manager.getState().participants.find((participant) => participant.isLocal)?.signalPort).toBe(port + 1);
 
     const sender = dgram.createSocket('udp4');
     const send = async (roomId: string): Promise<void> => {
@@ -61,6 +73,37 @@ describe('presença LAN', () => {
     sender.close();
 
     expect(manager.getState().participants.map((participant) => participant.displayName)).toContain('Computador B');
+    expect(manager.getState().participants.find((participant) => !participant.isLocal)?.signalPort).toBeUndefined();
+  });
+
+  it('inicia e encerra o transporte de sinalização junto com a presença', async () => {
+    const presencePort = await freeUdpPort();
+    let signalPort = await freeUdpPort();
+    while (signalPort === presencePort) signalPort = await freeUdpPort();
+    let received: LanSignalMessage | undefined;
+    const manager = new PresenceManager(new LabLogger(), () => undefined, {
+      port: presencePort,
+      signalPort,
+      targets: () => [],
+      onSignalMessage: (message) => { received = message; },
+    });
+    managers.push(manager);
+    const state = await manager.start('sala-local', 'Computador A');
+    const localParticipantId = state.participants.find((participant) => participant.isLocal)?.participantId;
+    expect(localParticipantId).toBeTruthy();
+    expect(state.participants.find((participant) => participant.isLocal)?.signalPort).toBe(signalPort);
+
+    const sender = dgram.createSocket('udp4');
+    const message: LanSignalMessage = {
+      type: 'lan-signal', version: 1, roomId: 'sala-local', sessionId: 'sessao-1',
+      fromParticipantId: 'remote-1', toParticipantId: localParticipantId!, kind: 'offer', sdp: 'v=0',
+    };
+    await new Promise<void>((resolve, reject) => {
+      sender.send(serializeLanSignalMessage(message), signalPort, '127.0.0.1', (error) => error ? reject(error) : resolve());
+    });
+    await waitFor(() => received?.sessionId === 'sessao-1');
+    expect(received).toEqual(message);
+    await new Promise<void>((resolve) => sender.close(() => resolve()));
   });
 });
 

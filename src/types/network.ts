@@ -39,6 +39,7 @@ export interface HostState {
 export interface PresenceOptions {
   roomId: string;
   displayName: string;
+  signalPort?: number;
 }
 
 export interface PresenceParticipant {
@@ -47,6 +48,7 @@ export interface PresenceParticipant {
   displayName: string;
   address?: string;
   presencePort?: number;
+  signalPort?: number;
   lastSeenAt: string;
   isLocal: boolean;
 }
@@ -204,6 +206,14 @@ export interface ExportResult {
   paths?: string[];
 }
 
+export interface RawFileEntry {
+  relativePath: string;
+  name: string;
+  size: number;
+  isDirectory: boolean;
+  isSymbolicLink: boolean;
+}
+
 export interface P2PApi {
   listInterfaces(): Promise<NetworkAddress[]>;
   startPresence(options: PresenceOptions): Promise<PresenceState>;
@@ -226,5 +236,7 @@ export interface P2PApi {
   stopWanHost(): Promise<WanState>;
   getWanState(): Promise<WanState>;
   exportWanReport(): Promise<ExportResult>;
+  selectSharedDirectory(): Promise<string | null>;
+  listSharedDirectory(rootPath: string): Promise<RawFileEntry[]>;
   onNetworkEvent(listener: (event: NetworkEvent) => void): () => void;
 }

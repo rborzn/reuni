@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import type { PresenceParticipant, PresenceState } from '../../src/types/network';
 import { listLanBroadcastTargets, type PresenceTarget } from './interfaces';
 import type { LabLogger } from './logger';
-import { parsePresenceMessage, serializePresenceMessage, type PresenceMessage } from './protocol';
+import { LanSignalTransport } from './signalTransport';
+import { parsePresenceMessage, serializePresenceMessage, type LanSignalMessage, type PresenceMessage } from './protocol';
 
 export const PRESENCE_PORT = 45822;
 const PRESENCE_TTL_MS = 9_000;
@@ -13,6 +14,8 @@ interface PresenceManagerOptions {
   port?: number;
   heartbeatMs?: number;
   targets?: () => PresenceTarget[];
+  signalPort?: number;
+  onSignalMessage?: (message: LanSignalMessage, address: string) => void;
 }
 
 interface PresenceRecord {
@@ -51,6 +54,7 @@ export class PresenceRegistry {
         presencePort: record.presencePort,
         lastSeenAt: new Date(record.lastSeenMs).toISOString(),
         isLocal: false,
+        ...(record.message.signalPort === undefined ? {} : { signalPort: record.message.signalPort }),
       }));
   }
 }
@@ -62,6 +66,8 @@ export class PresenceManager {
   private roomId = '';
   private displayName = '';
   private participantId = '';
+  private signalPort?: number;
+  private signalTransport?: LanSignalTransport;
   private lastError?: string;
   private readonly registry = new PresenceRegistry();
 
@@ -86,13 +92,20 @@ export class PresenceManager {
     };
   }
 
-  async start(roomId: string, displayName: string): Promise<PresenceState> {
+  async start(roomId: string, displayName: string, signalPort = this.options.signalPort): Promise<PresenceState> {
     if (this.active) throw new Error('A presença LAN já está ativa. Pare-a antes de iniciar outra.');
     this.roomId = boundedText(roomId, 'sala', 80);
     this.displayName = boundedText(displayName, 'participante', 64);
     this.participantId = randomUUID();
+    if (signalPort !== undefined && (!Number.isInteger(signalPort) || signalPort < 1 || signalPort > 65_535)) {
+      throw new Error('A porta de sinalização deve estar entre 1 e 65535.');
+    }
+    this.signalPort = signalPort;
     this.lastError = undefined;
     const port = this.options.port ?? PRESENCE_PORT;
+    if (signalPort !== undefined && signalPort === port) {
+      throw new Error('A porta de sinalização deve ser diferente da porta de presença.');
+    }
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
     this.socket = socket;
 
@@ -118,6 +131,23 @@ export class PresenceManager {
       throw error;
     });
 
+    if (signalPort !== undefined) {
+      const signalTransport = new LanSignalTransport(this.participantId, this.roomId, {
+        bindAddress: '0.0.0.0',
+        port: signalPort,
+        onMessage: (message, address) => this.options.onSignalMessage?.(message, address),
+        onError: (error) => this.handleRuntimeError(error),
+      });
+      try {
+        await signalTransport.start();
+        this.signalTransport = signalTransport;
+      } catch (error) {
+        this.socket = undefined;
+        await closeSocket(socket);
+        throw error;
+      }
+    }
+
     this.active = true;
     this.logger.add({ level: 'success', localAddress: '0.0.0.0', port, result: `Presença LAN iniciada na sala ${this.roomId}` });
     this.emitState();
@@ -138,12 +168,20 @@ export class PresenceManager {
     this.heartbeat = undefined;
     const socket = this.socket;
     this.socket = undefined;
+    const signalTransport = this.signalTransport;
+    this.signalTransport = undefined;
     this.active = false;
     this.registry.removeExpired(Number.POSITIVE_INFINITY);
     if (socket) await closeSocket(socket);
+    if (signalTransport) await signalTransport.stop();
     this.logger.add({ level: 'info', localAddress: '0.0.0.0', port: this.options.port ?? PRESENCE_PORT, result: 'Presença LAN parada' });
     this.emitState();
     return this.getState();
+  }
+
+  async sendSignal(message: LanSignalMessage, address: string, port: number): Promise<void> {
+    if (!this.signalTransport) throw new Error('O transporte de sinalização não está ativo.');
+    await this.signalTransport.send(message, address, port);
   }
 
   private handleMessage(data: Buffer, address: string, remotePort: number): void {
@@ -158,6 +196,7 @@ export class PresenceManager {
     const message: PresenceMessage = {
       type: 'presence', version: 1, status, roomId: this.roomId, participantId: this.participantId,
       displayName: this.displayName, timestamp: Date.now(), ttlMs: PRESENCE_TTL_MS,
+      ...(this.signalPort === undefined ? {} : { signalPort: this.signalPort }),
     };
     const payload = serializePresenceMessage(message);
     const port = this.options.port ?? PRESENCE_PORT;
@@ -172,6 +211,7 @@ export class PresenceManager {
     return {
       participantId: this.participantId, roomId: this.roomId, displayName: this.displayName,
       lastSeenAt: new Date(now).toISOString(), presencePort: this.options.port ?? PRESENCE_PORT, isLocal: true,
+      ...(this.signalPort === undefined ? {} : { signalPort: this.signalPort }),
     };
   }
 

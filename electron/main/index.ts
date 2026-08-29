@@ -55,7 +55,7 @@ function createWindow(): void {
 
 function registerIpc(): void {
   ipcMain.handle('network:list-interfaces', () => listNetworkAddresses());
-  ipcMain.handle('presence:start', (_event, options: PresenceOptions) => presence.start(options.roomId, options.displayName));
+  ipcMain.handle('presence:start', (_event, options: PresenceOptions) => presence.start(options.roomId, options.displayName, options.signalPort));
   ipcMain.handle('presence:stop', () => presence.stop());
   ipcMain.handle('presence:get-state', () => presence.getState());
   ipcMain.handle('host:start', (_event, options: HostOptions) => host.start(options));
@@ -116,6 +116,19 @@ function registerIpc(): void {
     await fs.writeFile(txtPath, formatWanReport(report), 'utf8');
     return { canceled: false, paths: [jsonPath, txtPath] };
   });
+  ipcMain.handle('shared:select-directory', async () => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: 'Selecionar diretório compartilhado',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    const selected = result.filePaths[0];
+    if (typeof selected !== 'string' || !selected) return null;
+    const stats = await fs.stat(selected).catch(() => null);
+    if (!stats || !stats.isDirectory()) throw new Error('O caminho selecionado não é um diretório válido.');
+    return selected;
+  });
+  ipcMain.handle('shared:list-directory', (_event, rootPath: string) => listSharedDirectory(rootPath));
 }
 
 app.whenReady().then(() => {
@@ -152,6 +165,45 @@ app.on('window-all-closed', () => {
 
 function fileTimestamp(): string {
   return new Date().toISOString().replace(/[:.]/g, '-');
+}
+
+const SHARED_WALK = { maxEntries: 500, maxDepth: 4 } as const;
+
+async function listSharedDirectory(root: string): Promise<import('../../src/types/network').RawFileEntry[]> {
+  if (typeof root !== 'string' || !root) throw new Error('Diretório inválido.');
+  const stats = await fs.stat(root).catch(() => null);
+  if (!stats || !stats.isDirectory()) throw new Error('Diretório não encontrado.');
+  const out: import('../../src/types/network').RawFileEntry[] = [];
+  async function walk(dir: string, depth: number): Promise<void> {
+    if (depth > SHARED_WALK.maxDepth || out.length >= SHARED_WALK.maxEntries) return;
+    let items;
+    try {
+      items = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      if (out.length >= SHARED_WALK.maxEntries) return;
+      const abs = path.join(dir, item.name);
+      const relativePath = path.relative(root, abs).split(path.sep).join('/');
+      const isSymbolicLink = item.isSymbolicLink();
+      let size = 0;
+      let isDirectory = item.isDirectory();
+      if (!isSymbolicLink) {
+        try {
+          const entryStat = await fs.stat(abs);
+          size = entryStat.size;
+          isDirectory = entryStat.isDirectory();
+        } catch {
+          continue;
+        }
+      }
+      out.push({ relativePath, name: item.name, size, isDirectory, isSymbolicLink });
+      if (isDirectory && !isSymbolicLink && depth + 1 <= SHARED_WALK.maxDepth) await walk(abs, depth + 1);
+    }
+  }
+  await walk(root, 0);
+  return out;
 }
 
 function formatReport(report: TestReport): string {

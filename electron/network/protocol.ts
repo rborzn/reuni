@@ -14,6 +14,35 @@ export interface PongMessage {
 
 export type DiagnosticMessage = PingMessage | PongMessage;
 
+export const LAN_SIGNAL_LIMITS = {
+  maxDescriptionBytes: 256 * 1024,
+  maxCandidateBytes: 8 * 1024,
+} as const;
+
+export type LanSignalMessage =
+  | {
+      type: 'lan-signal';
+      version: 1;
+      roomId: string;
+      sessionId: string;
+      fromParticipantId: string;
+      toParticipantId: string;
+      kind: 'offer' | 'answer';
+      sdp: string;
+    }
+  | {
+      type: 'lan-signal';
+      version: 1;
+      roomId: string;
+      sessionId: string;
+      fromParticipantId: string;
+      toParticipantId: string;
+      kind: 'ice';
+      candidate: string;
+      sdpMid?: string;
+      sdpMLineIndex?: number;
+    };
+
 export interface PresenceMessage {
   type: 'presence';
   version: 1;
@@ -23,6 +52,7 @@ export interface PresenceMessage {
   displayName: string;
   timestamp: number;
   ttlMs: number;
+  signalPort?: number;
 }
 
 export function normalizeIpAddress(input: string): string {
@@ -69,6 +99,40 @@ export function serializeMessage(message: DiagnosticMessage): Buffer {
   return Buffer.from(JSON.stringify(message), 'utf8');
 }
 
+export function parseLanSignalMessage(data: Buffer | string): LanSignalMessage | null {
+  try {
+    const value: unknown = JSON.parse(data.toString());
+    if (!value || typeof value !== 'object') return null;
+    const candidate = value as Partial<LanSignalMessage>;
+    if (
+      candidate.type !== 'lan-signal' ||
+      candidate.version !== 1 ||
+      !isBoundedText(candidate.roomId, 1, 80) ||
+      !isBoundedText(candidate.sessionId, 1, 120) ||
+      !isBoundedText(candidate.fromParticipantId, 1, 80) ||
+      !isBoundedText(candidate.toParticipantId, 1, 80) ||
+      candidate.fromParticipantId === candidate.toParticipantId
+    ) return null;
+    if (candidate.kind === 'offer' || candidate.kind === 'answer') {
+      if (!isBoundedText(candidate.sdp, 1, LAN_SIGNAL_LIMITS.maxDescriptionBytes)) return null;
+      return candidate as LanSignalMessage;
+    }
+    if (
+      candidate.kind === 'ice' &&
+      isBoundedText(candidate.candidate, 1, LAN_SIGNAL_LIMITS.maxCandidateBytes) &&
+      (candidate.sdpMid === undefined || isBoundedText(candidate.sdpMid, 1, 80)) &&
+      (candidate.sdpMLineIndex === undefined || (Number.isInteger(candidate.sdpMLineIndex) && candidate.sdpMLineIndex >= 0 && candidate.sdpMLineIndex <= 255))
+    ) return candidate as LanSignalMessage;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function serializeLanSignalMessage(message: LanSignalMessage): Buffer {
+  return Buffer.from(JSON.stringify(message), 'utf8');
+}
+
 export function parsePresenceMessage(data: Buffer | string): PresenceMessage | null {
   try {
     const value: unknown = JSON.parse(data.toString());
@@ -83,6 +147,7 @@ export function parsePresenceMessage(data: Buffer | string): PresenceMessage | n
       isBoundedText(candidate.displayName, 1, 64) &&
       typeof candidate.timestamp === 'number' && Number.isFinite(candidate.timestamp) &&
       typeof candidate.ttlMs === 'number' && Number.isInteger(candidate.ttlMs) && candidate.ttlMs >= 3_000 && candidate.ttlMs <= 30_000
+      && (candidate.signalPort === undefined || (Number.isInteger(candidate.signalPort) && candidate.signalPort >= 1 && candidate.signalPort <= 65_535))
     ) {
       return candidate as PresenceMessage;
     }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   HostState,
   LogEntry,
@@ -11,16 +11,63 @@ import type {
   WanInterface,
   WanState,
 } from './types/network';
+import { FIRST_TAB_ID, ROOM_TABS, type RoomTab, type RoomTabId } from './roomNavigation';
+import {
+  createLocalStorageBackedStore,
+  LocalConfigStore,
+  type AuthorizedDirectory,
+  type LocalProfile,
+  type LocalRoom,
+  type QuickNote,
+} from './storage/localStore';
+import {
+  scanSharedEntries,
+  type EntryRejection,
+  type SharedEntry,
+} from './storage/sharedFiles';
+import {
+  ChannelStore,
+  listActiveChannels,
+  listChannelEvents,
+  type ChannelEvent,
+  type ChannelEventKind,
+  type LocalChannel,
+} from './storage/channelStore';
+import {
+  requestCapture,
+  transitionCapture,
+  type CaptureKind,
+  type CaptureQuality,
+  type CaptureStatus,
+} from './media/capture';
 
 const DEFAULT_PORT = 45821;
-type AppView = 'room' | 'lab';
 
 function App() {
-  const [view, setView] = useState<AppView>('room');
+  const [activeTab, setActiveTab] = useState<RoomTabId>(FIRST_TAB_ID);
   const [roomSidebarOpen, setRoomSidebarOpen] = useState(true);
   const [presence, setPresence] = useState<PresenceState>({ active: false, participants: [] });
-  const [roomId, setRoomId] = useState('sala-local');
-  const [displayName, setDisplayName] = useState('Este computador');
+  const [profile, setProfile] = useState<LocalProfile | null>(null);
+  const [rooms, setRooms] = useState<LocalRoom[]>([]);
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [notes, setNotes] = useState<QuickNote[]>([]);
+  const [authorizedDir, setAuthorizedDir] = useState<AuthorizedDirectory | null>(null);
+  const [sharedEntries, setSharedEntries] = useState<SharedEntry[]>([]);
+  const [sharedRejections, setSharedRejections] = useState<EntryRejection[]>([]);
+  const [sharedError, setSharedError] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const localStore = useMemo(() => createLocalStorageBackedStore(), []);
+  const configStore = useMemo(() => new LocalConfigStore(localStore), [localStore]);
+  const channelStore = useMemo(() => profile ? new ChannelStore(localStore, profile.id) : null, [localStore, profile?.id]);
+  const roomId = selectedRoomId ?? rooms[0]?.id ?? 'sala-local';
+  const displayName = profile?.displayName ?? 'Este computador';
+  const [channels, setChannels] = useState<LocalChannel[]>([]);
+  const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
+  const [channelEvents, setChannelEvents] = useState<ChannelEvent[]>([]);
+  const [captureStatus, setCaptureStatus] = useState<CaptureStatus>({ state: 'idle' });
+  const [captureKind, setCaptureKind] = useState<CaptureKind | null>(null);
+  const [captureQuality, setCaptureQuality] = useState<CaptureQuality>('720p');
+  const [captureStream, setCaptureStream] = useState<MediaStream | null>(null);
   const [addresses, setAddresses] = useState<NetworkAddress[]>([]);
   const [host, setHost] = useState<HostState>({ active: false });
   const [hostProtocol, setHostProtocol] = useState<NetworkProtocol>('udp');
@@ -57,8 +104,6 @@ function App() {
         setHost(state);
         setLogs(initialLogs);
         setPresence(presenceState);
-        if (presenceState.roomId) setRoomId(presenceState.roomId);
-        if (presenceState.localDisplayName) setDisplayName(presenceState.localDisplayName);
         const preferred = found.find((item) => item.kind === 'ipv4-private') ?? found.find((item) => item.kind === 'ipv6-global') ?? found[0];
         if (preferred) {
           setHostAddress(preferred.address);
@@ -88,6 +133,39 @@ function App() {
     });
     return () => { mounted = false; unsubscribe(); };
   }, []);
+
+  useEffect(() => {
+    const created = configStore.ensureProfile();
+    if (configStore.listRooms().length === 0) configStore.createRoom('sala-local', created.id);
+    refreshLocal();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function refreshLocal(): void {
+    const config = configStore.load();
+    setProfile(config.profile);
+    setRooms(config.rooms);
+    setSelectedRoomId(config.selectedRoomId);
+    setNotes(config.notes);
+    setAuthorizedDir(config.authorizedDirectory);
+  }
+
+  function refreshChannels(nextRoomId = roomId): void {
+    if (!channelStore) {
+      setChannels([]); setSelectedChannelId(null); setChannelEvents([]);
+      return;
+    }
+    const active = listActiveChannels(channelStore.load(nextRoomId), nextRoomId);
+    setChannels(active);
+    setSelectedChannelId((current) => active.some((channel) => channel.id === current) ? current : active[0]?.id ?? null);
+  }
+
+  useEffect(() => { refreshChannels(); }, [channelStore, roomId]);
+
+  useEffect(() => {
+    if (!channelStore || !selectedChannelId) { setChannelEvents([]); return; }
+    setChannelEvents(listChannelEvents(channelStore.load(roomId), selectedChannelId));
+  }, [channelStore, roomId, selectedChannelId]);
 
   const hasGlobalIpv6 = addresses.some((item) => item.kind === 'ipv6-global');
   const hostChoices = useMemo(() => addresses.filter((item) => !['ipv4-other', 'ipv6-other'].includes(item.kind)), [addresses]);
@@ -152,6 +230,153 @@ function App() {
     catch (reason) { setError(messageOf(reason)); }
   }
 
+  function handleRenameProfile(name: string): void {
+    const result = configStore.updateProfileName(name);
+    if (!result.ok) { setError(labelFor(result.reason)); return; }
+    refreshLocal();
+  }
+
+  function handleCreateRoom(name: string): void {
+    if (!profile) return;
+    const result = configStore.createRoom(name, profile.id);
+    if (!result.ok) { setError(labelFor(result.reason)); return; }
+    refreshLocal();
+  }
+
+  function handleSelectRoom(id: string): void {
+    const result = configStore.selectRoom(id);
+    if (!result.ok) { setError(labelFor(result.reason)); return; }
+    refreshLocal();
+  }
+
+  function handleDeleteRoom(id: string): void {
+    if (!profile) return;
+    const result = configStore.deleteRoom(id, profile.id);
+    if (!result.ok) { setError(labelFor(result.reason)); return; }
+    refreshLocal();
+  }
+
+  function handleAddNote(text: string): void {
+    const result = configStore.addNote(text);
+    if (!result.ok) { setError(labelFor(result.reason)); return; }
+    refreshLocal();
+  }
+
+  function handleUpdateNote(id: string, text: string): void {
+    const result = configStore.updateNote(id, text);
+    if (!result.ok) { setError(labelFor(result.reason)); return; }
+    refreshLocal();
+  }
+
+  function handleDeleteNote(id: string): void {
+    const result = configStore.deleteNote(id);
+    if (!result.ok) { setError(labelFor(result.reason)); return; }
+    refreshLocal();
+  }
+
+  function handleCreateChannel(name: string): void {
+    if (!channelStore || !profile) return;
+    const result = channelStore.create(roomId, name, profile.id);
+    if (!result.ok) { setError(labelFor(result.reason)); return; }
+    refreshChannels();
+    setSelectedChannelId(result.value.id);
+  }
+
+  function handleDeleteChannel(id: string): void {
+    if (!channelStore || !profile) return;
+    const result = channelStore.delete(roomId, id, profile.id);
+    if (!result.ok) { setError(labelFor(result.reason)); return; }
+    refreshChannels();
+  }
+
+  function handleAddChannelEvent(kind: ChannelEventKind, body: string): void {
+    if (!channelStore || !selectedChannelId || !profile) return;
+    const result = channelStore.append(roomId, selectedChannelId, { authorId: profile.id, kind, body });
+    if (!result.ok) { setError(labelFor(result.reason)); return; }
+    setChannelEvents(listChannelEvents(channelStore.load(roomId), selectedChannelId));
+    setNotice('Evento salvo na cópia local do canal. Sincronização LAN ainda não está conectada.');
+  }
+
+  function stopCapture(): void {
+    captureStream?.getTracks().forEach((track) => track.stop());
+    setCaptureStream(null);
+    setCaptureStatus((status) => transitionCapture(status, { type: 'ended' }));
+    setCaptureKind(null);
+  }
+
+  async function startCapture(kind: CaptureKind, quality: CaptureQuality): Promise<void> {
+    if (typeof navigator.mediaDevices === 'undefined') {
+      setCaptureStatus({ state: 'error', error: 'captura de mídia não disponível neste ambiente' });
+      return;
+    }
+    stopCapture();
+    let status = transitionCapture({ state: 'idle' }, { type: 'request-permission' });
+    setCaptureKind(kind); setCaptureQuality(quality); setCaptureStatus(status); setError('');
+    try {
+      const stream = await requestCapture(kind, quality, navigator.mediaDevices);
+      status = transitionCapture(status, { type: 'permission-granted' });
+      status = transitionCapture(status, { type: 'connected' });
+      setCaptureStream(stream); setCaptureStatus(status);
+      stream.getTracks().forEach((track) => track.addEventListener('ended', () => {
+        setCaptureStream(null); setCaptureKind(null); setCaptureStatus({ state: 'ended' });
+      }, { once: true }));
+    } catch (reason: unknown) {
+      setCaptureStream(null); setCaptureStatus(transitionCapture(status, { type: 'failed', message: messageOf(reason) }));
+    }
+  }
+
+  function labelFor(reason: string): string {
+    switch (reason) {
+      case 'nome-vazio': return 'O nome não pode ficar vazio.';
+      case 'limite-salas': return 'Número máximo de salas locais atingido.';
+      case 'limite-notas': return 'Número máximo de notas atingido.';
+      case 'nao-autorizado': return 'Apenas o criador local pode excluir esta sala.';
+      case 'sala-inexistente': return 'Sala não encontrada.';
+      case 'nota-inexistente': return 'Nota não encontrada.';
+      case 'perfil-ausente': return 'Perfil local não encontrado.';
+      case 'limite-canais': return 'Número máximo de canais atingido nesta sala.';
+      case 'canal-inexistente': return 'Canal não encontrado ou já excluído.';
+      case 'autor-ausente': return 'Autor local não encontrado.';
+      case 'conteudo-vazio': return 'O conteúdo do evento não pode ficar vazio.';
+      case 'conteudo-muito-grande': return 'O conteúdo ultrapassa o limite local de 64 KiB.';
+      default: return 'Operação local inválida.';
+    }
+  }
+
+  async function handleSelectDirectory(): Promise<void> {
+    if (typeof window.p2p === 'undefined') return;
+    setError(''); setSharedError('');
+    try {
+      const selected = await window.p2p.selectSharedDirectory();
+      if (!selected) return;
+      configStore.authorizeDirectory(selected);
+      setSharedEntries([]); setSharedRejections([]);
+      refreshLocal();
+    } catch (reason) { setError(messageOf(reason)); }
+  }
+
+  function handleRevokeDirectory(): void {
+    configStore.revokeDirectory();
+    setSharedEntries([]); setSharedRejections([]); setSharedError('');
+    refreshLocal();
+  }
+
+  async function handleListDirectory(): Promise<void> {
+    if (!authorizedDir || typeof window.p2p === 'undefined') return;
+    setSharedError(''); setScanning(true);
+    try {
+      const raw = await window.p2p.listSharedDirectory(authorizedDir.path);
+      const result = scanSharedEntries(raw);
+      setSharedEntries(result.entries);
+      setSharedRejections(result.rejections);
+    } catch (reason) {
+      setSharedError(messageOf(reason));
+      setSharedEntries([]); setSharedRejections([]);
+    } finally {
+      setScanning(false);
+    }
+  }
+
   async function toggleWanHost(): Promise<void> {
     setWanBusy(true); setError(''); setNotice('');
     try {
@@ -179,24 +404,37 @@ function App() {
     <main className="app-shell">
       <nav className="app-nav" aria-label="Navegação principal">
         <div className="brand-lockup"><span className="brand-mark">CP</span><div><strong>Comunicator P2P</strong><small>Base local verificável</small></div></div>
-        <div className="view-switch">
-          <button className={view === 'room' ? 'selected' : ''} onClick={() => setView('room')}>Sala</button>
-          <button className={view === 'lab' ? 'selected' : ''} onClick={() => setView('lab')}>Laboratório</button>
+        <div className="tab-bar" role="tablist" aria-label="Navegação principal">
+          {ROOM_TABS.map((tab) => (
+            <button key={tab.id} role="tab" aria-selected={activeTab === tab.id} className={`room-tab ${activeTab === tab.id ? 'selected' : ''}`} onClick={() => setActiveTab(tab.id)}>{tab.label}</button>
+          ))}
         </div>
       </nav>
 
-      {view === 'room' ? <RoomShell
+      {activeTab === 'acesso' ? <RoomShell
         sidebarOpen={roomSidebarOpen}
         onToggleSidebar={() => setRoomSidebarOpen((open) => !open)}
         presence={presence}
         roomId={roomId}
         displayName={displayName}
-        onRoomId={setRoomId}
-        onDisplayName={setDisplayName}
+        rooms={rooms}
+        selectedRoomId={selectedRoomId}
+        profileId={profile?.id ?? null}
+        onSelectRoom={handleSelectRoom}
+        onCreateRoom={handleCreateRoom}
+        onDeleteRoom={handleDeleteRoom}
+        onRenameProfile={handleRenameProfile}
         onStartPresence={() => void startPresence()}
         onStopPresence={() => void stopPresence()}
+        captureStream={captureStream}
+        captureKind={captureKind}
+        captureStatus={captureStatus}
+        captureQuality={captureQuality}
+        onQuality={setCaptureQuality}
+        onStartCapture={(kind) => void startCapture(kind, captureQuality)}
+        onStopCapture={stopCapture}
         available={typeof window.p2p !== 'undefined'}
-      /> : <>
+      /> : activeTab === 'laboratorio' ? <>
       <header className="topbar">
         <div>
           <span className="eyebrow">DIAGNÓSTICO LOCAL · SEM SERVIDOR EXTERNO</span>
@@ -302,33 +540,78 @@ function App() {
 
       <LogPanel logs={logs} onClear={async () => { await window.p2p.clearLogs(); setLogs([]); }} onNotice={setNotice} />
       <footer>Laboratório Fase 1 · presença M2 somente na LAN · nenhum dado é enviado a serviços externos.</footer>
-      </>}
+      </> : activeTab === 'perfil' ? <ProfileSection
+        profileId={profile?.id ?? null}
+        displayName={displayName}
+        onRenameProfile={handleRenameProfile}
+      /> : activeTab === 'notas' ? <NotesSection
+        notes={notes}
+        onCreateNote={handleAddNote}
+        onUpdateNote={handleUpdateNote}
+        onDeleteNote={handleDeleteNote}
+      /> : activeTab === 'arquivos' ? <SharedFilesSection
+        authorizedDir={authorizedDir}
+        onSelect={handleSelectDirectory}
+        onRevoke={handleRevokeDirectory}
+        onList={handleListDirectory}
+        entries={sharedEntries}
+        rejections={sharedRejections}
+        scanning={scanning}
+        error={sharedError}
+        available={typeof window.p2p !== 'undefined'}
+      /> : activeTab === 'canais' ? <ChannelsSection
+        roomName={rooms.find((room) => room.id === roomId)?.name ?? roomId}
+        channels={channels}
+        selectedChannelId={selectedChannelId}
+        events={channelEvents}
+        onSelectChannel={setSelectedChannelId}
+        onCreateChannel={handleCreateChannel}
+        onDeleteChannel={handleDeleteChannel}
+        onAddEvent={handleAddChannelEvent}
+      /> : <EmptySection tab={ROOM_TABS.find((tab) => tab.id === activeTab)!} />}
     </main>
   );
 }
 
 function RoomShell({
-  sidebarOpen, onToggleSidebar, presence, roomId, displayName, onRoomId, onDisplayName,
-  onStartPresence, onStopPresence, available,
+  sidebarOpen, onToggleSidebar, presence, roomId, displayName,
+  rooms, selectedRoomId, profileId,
+  onSelectRoom, onCreateRoom, onDeleteRoom, onRenameProfile,
+  onStartPresence, onStopPresence, captureStream, captureKind, captureStatus, captureQuality, onQuality, onStartCapture, onStopCapture, available,
 }: {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   presence: PresenceState;
   roomId: string;
   displayName: string;
-  onRoomId: (value: string) => void;
-  onDisplayName: (value: string) => void;
+  rooms: LocalRoom[];
+  selectedRoomId: string | null;
+  profileId: string | null;
+  onSelectRoom: (id: string) => void;
+  onCreateRoom: (name: string) => void;
+  onDeleteRoom: (id: string) => void;
+  onRenameProfile: (name: string) => void;
   onStartPresence: () => void;
   onStopPresence: () => void;
+  captureStream: MediaStream | null;
+  captureKind: CaptureKind | null;
+  captureStatus: CaptureStatus;
+  captureQuality: CaptureQuality;
+  onQuality: (quality: CaptureQuality) => void;
+  onStartCapture: (kind: CaptureKind) => void;
+  onStopCapture: () => void;
   available: boolean;
 }) {
   const remoteParticipants = presence.participants.filter((participant) => !participant.isLocal);
+  const [newRoomName, setNewRoomName] = useState('');
+  const [nameDraft, setNameDraft] = useState(displayName);
+  useEffect(() => { setNameDraft(displayName); }, [displayName]);
   return <section className={`room-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`} aria-labelledby="room-title">
     <header className="room-header">
       <div>
-        <span className="eyebrow">SALA LOCAL · M2 PRESENÇA</span>
+        <span className="eyebrow">ACESSO E SALAS · M1</span>
         <h1 id="room-title">Sala principal</h1>
-        <p>A tela compartilhada mantém prioridade; a presença agora pode ser observada somente na LAN local.</p>
+        <p>A tela compartilhada mantém prioridade; a presença pode ser observada na LAN local. Perfil, equipe, arquivos, canais e notas chegam nos próximos marcos.</p>
       </div>
       <div className="room-header-actions">
         <span className="room-status"><span className={`status-dot ${presence.active ? 'green' : ''}`} />{presence.active ? `Presença LAN · ${presence.participants.length} participante${presence.participants.length === 1 ? '' : 's'}` : 'Presença LAN parada'}</span>
@@ -339,28 +622,52 @@ function RoomShell({
     <div className="room-layout">
       <section className="share-stage" aria-labelledby="share-title">
         <div className="stage-grid" aria-hidden="true" />
-        <div className="share-stage-content">
+        {captureStream && captureKind !== 'microphone' ? <div className="media-preview-stage"><MediaPreview stream={captureStream} label={captureKind === 'screen' ? 'Tela compartilhada localmente' : 'Webcam local'} /></div> : <div className="share-stage-content">
           <div className="share-icon">⌗</div>
           <span className="stage-kicker">ÁREA PRINCIPAL</span>
-          <h2 id="share-title">Nenhuma tela compartilhada</h2>
-          <p>A tela compartilhada ocupará este espaço. A captura e o transporte P2P ainda não fazem parte desta base.</p>
-          <span className="state-chip">Estado: vazio</span>
-        </div>
-        <div className="stage-footer"><span>Compartilhamento de tela</span><span className="future-label">M4 · futuro</span></div>
+          <h2 id="share-title">{captureKind === 'microphone' ? 'Microfone local ativo' : 'Nenhuma tela compartilhada'}</h2>
+          <p>{captureKind === 'microphone' ? 'O áudio foi capturado localmente. Publicação para outros participantes depende do WebRTC LAN.' : 'A tela compartilhada ocupará este espaço. A captura local pode ser iniciada no painel lateral.'}</p>
+          <span className="state-chip">Estado: {captureStatus.state}</span>
+        </div>}
+        <div className="stage-footer"><span>{captureKind === 'screen' ? 'Tela compartilhada · preview local' : 'Compartilhamento de tela'}</span><span className="future-label">WebRTC remoto · futuro</span></div>
       </section>
 
       <aside className="room-sidebar" aria-label="Painel da sala">
         <section className="room-card presence-setup">
-          <div className="room-card-heading"><h2>Entrar na LAN</h2><span className="future-label">M2</span></div>
-          <label>Sala
-            <input value={roomId} disabled={presence.active || !available} maxLength={80} onChange={(event) => onRoomId(event.target.value)} />
-          </label>
+          <div className="room-card-heading"><h2>Acesso e salas</h2><span className="future-label">M2</span></div>
+          <div className="rooms-block">
+            <div className="room-card-subheading"><span>Salas locais</span><span className="count">{rooms.length}</span></div>
+            {rooms.length === 0 ? (
+              <p className="room-empty compact"><span className="empty-avatar">+</span><strong>Nenhuma sala</strong><p>Crie uma sala local para começar.</p></p>
+            ) : (
+              <ul className="rooms-list">
+                {rooms.map((room) => (
+                  <li key={room.id} className={`room-row ${selectedRoomId === room.id ? 'selected' : ''}`}>
+                    <button className="room-row-select" disabled={presence.active || !available} onClick={() => onSelectRoom(room.id)}>
+                      <span className="room-row-name">{room.name}</span>
+                      {room.ownerId === profileId && <span className="room-row-owner">criador</span>}
+                      {selectedRoomId === room.id && <span className="room-row-badge">selecionada</span>}
+                    </button>
+                    {room.ownerId === profileId && (
+                      <button className="room-row-delete ghost" disabled={presence.active || !available} onClick={() => onDeleteRoom(room.id)} title="Excluir sala (apenas criador local)">Excluir</button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <form className="room-create" onSubmit={(event) => { event.preventDefault(); onCreateRoom(newRoomName); setNewRoomName(''); }}>
+              <input value={newRoomName} maxLength={64} placeholder="Nome da nova sala" onChange={(event) => setNewRoomName(event.target.value)} />
+              <button type="submit" className="ghost" disabled={!newRoomName.trim() || !available}>Criar sala</button>
+            </form>
+          </div>
           <label>Nome exibido
-            <input value={displayName} disabled={presence.active || !available} maxLength={64} onChange={(event) => onDisplayName(event.target.value)} />
+            <input value={nameDraft} maxLength={64} disabled={presence.active || !available} onChange={(event) => setNameDraft(event.target.value)} />
           </label>
+          <button className="ghost" disabled={presence.active || !available || !nameDraft.trim() || nameDraft === displayName} onClick={() => onRenameProfile(nameDraft)}>Salvar nome</button>
           <button className={presence.active ? 'danger primary-action' : 'primary primary-action'} disabled={!available} onClick={presence.active ? onStopPresence : onStartPresence}>
             {presence.active ? 'Parar presença LAN' : 'Anunciar presença LAN'}
           </button>
+          {profileId && <small className="room-note">Perfil local: {profileId}</small>}
           {!available && <small className="room-note">Disponível no executável Electron; esta inspeção web não abre sockets.</small>}
           {presence.error && <small className="room-error">{presence.error}</small>}
         </section>
@@ -381,12 +688,149 @@ function RoomShell({
           <div className="room-empty compact"><span className="message-icon">···</span><strong>Sem mensagens</strong><p>O canal de texto ainda não está conectado.</p></div>
         </section>
         <section className="room-card room-controls">
-          <div className="room-card-heading"><h2>Controles</h2><span className="future-label">M4</span></div>
-          <button className="room-control" disabled title="O compartilhamento ainda não está implementado">▣ <span>Compartilhar tela</span><small>Indisponível</small></button>
-          <button className="room-control" disabled title="O áudio ainda não está implementado">◉ <span>Áudio</span><small>Indisponível</small></button>
+          <div className="room-card-heading"><h2>Controles</h2><span className="future-label">captura local</span></div>
+          <label className="media-quality">Qualidade de vídeo
+            <select value={captureQuality} disabled={captureStatus.state === 'permission' || captureStatus.state === 'connecting'} onChange={(event) => onQuality(event.target.value as CaptureQuality)}><option value="720p">720p · até 30 fps</option><option value="full-hd">Full HD · até 15 fps</option></select>
+          </label>
+          {captureStatus.state === 'active'
+            ? <button className="room-control danger-text" onClick={onStopCapture}>■ <span>Encerrar {captureKind === 'screen' ? 'tela' : captureKind === 'camera' ? 'webcam' : 'áudio'}</span><small>Local</small></button>
+            : <>
+              <button className="room-control" onClick={() => onStartCapture('screen')}>▣ <span>Compartilhar tela</span><small>Preview local</small></button>
+              <button className="room-control" onClick={() => onStartCapture('camera')}>◉ <span>Webcam</span><small>Preview local</small></button>
+              <button className="room-control" onClick={() => onStartCapture('microphone')}>◌ <span>Microfone</span><small>Captura local</small></button>
+            </>}
+          {captureStatus.state === 'error' && <small className="room-error">{captureStatus.error}</small>}
+          <small className="room-note">Mídia remota e WebRTC ainda não estão conectados.</small>
         </section>
         <div className="room-contract"><strong>Estados observáveis</strong><span>parado · ativo · expirado · erro</span><p>Presença usa UDP de descoberta na LAN; mensagens e mídia ainda não estão conectadas.</p></div>
       </aside>
+    </div>
+  </section>;
+}
+
+function MediaPreview({ stream, label }: { stream: MediaStream; label: string }) {
+  const ref = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    if (!ref.current) return;
+    ref.current.srcObject = stream;
+    return () => { if (ref.current) ref.current.srcObject = null; };
+  }, [ref, stream]);
+  return <div className="media-preview-wrap"><video ref={(node) => { ref.current = node; }} autoPlay muted playsInline aria-label={label} /><span className="media-preview-label">{label}</span></div>;
+}
+
+function ChannelsSection({
+  roomName, channels, selectedChannelId, events, onSelectChannel, onCreateChannel, onDeleteChannel, onAddEvent,
+}: {
+  roomName: string;
+  channels: LocalChannel[];
+  selectedChannelId: string | null;
+  events: ChannelEvent[];
+  onSelectChannel: (id: string) => void;
+  onCreateChannel: (name: string) => void;
+  onDeleteChannel: (id: string) => void;
+  onAddEvent: (kind: ChannelEventKind, body: string) => void;
+}) {
+  const [channelDraft, setChannelDraft] = useState('');
+  const [eventDraft, setEventDraft] = useState('');
+  const [eventKind, setEventKind] = useState<ChannelEventKind>('text');
+  const selected = channels.find((channel) => channel.id === selectedChannelId);
+  return <section className="empty-section channels-section" aria-labelledby="channels-title">
+    <div className="empty-section-inner channels-inner">
+      <span className="empty-section-kicker">Canais · cópia local</span>
+      <h1 id="channels-title">Canais da sala {roomName}</h1>
+      <p>Eventos são guardados localmente por sala e podem ser mesclados de forma idempotente quando o transporte LAN existir. Nenhum evento é enviado nesta etapa.</p>
+      <form className="channel-create" onSubmit={(event) => { event.preventDefault(); if (channelDraft.trim()) { onCreateChannel(channelDraft); setChannelDraft(''); } }}>
+        <input value={channelDraft} maxLength={64} placeholder="Nome do novo canal" onChange={(event) => setChannelDraft(event.target.value)} />
+        <button type="submit" className="primary" disabled={!channelDraft.trim()}>Criar canal</button>
+      </form>
+      {channels.length === 0 ? (
+        <div className="room-empty compact"><span className="message-icon">···</span><strong>Nenhum canal local</strong><p>Crie o primeiro canal desta sala. A sincronização entre participantes será conectada depois.</p></div>
+      ) : <div className="channels-layout">
+        <aside className="channels-list" aria-label="Canais da sala">
+          {channels.map((channel) => <div className={`channel-row ${channel.id === selectedChannelId ? 'selected' : ''}`} key={channel.id}>
+            <button className="channel-select" onClick={() => onSelectChannel(channel.id)}><strong>{channel.name}</strong><small>cópia local</small></button>
+            <button className="ghost channel-delete" onClick={() => onDeleteChannel(channel.id)} title="Excluir canal (apenas criador local)">Excluir</button>
+          </div>)}
+        </aside>
+        <section className="channel-detail" aria-label="Conteúdo do canal">
+          <div className="channel-detail-heading"><div><span className="empty-section-kicker">Canal selecionado</span><h2>{selected?.name ?? '—'}</h2></div><span className="state-chip">somente local</span></div>
+          {!selected ? <p className="room-empty compact">Selecione um canal para visualizar seus eventos.</p> : <>
+            <ul className="channel-events">
+              {events.length === 0 ? <li className="room-empty compact">Nenhum evento neste canal.</li> : events.map((event) => <li key={event.id}><span className="event-kind">{event.kind}</span><p>{event.body}</p><small>{new Date(event.createdAt).toLocaleString('pt-BR')}</small></li>)}
+            </ul>
+            <form className="channel-event-create" onSubmit={(event) => { event.preventDefault(); if (eventDraft.trim()) { onAddEvent(eventKind, eventDraft); setEventDraft(''); } }}>
+              <div className="event-input-row"><select value={eventKind} onChange={(event) => setEventKind(event.target.value as ChannelEventKind)} aria-label="Tipo de evento"><option value="text">Texto</option><option value="photo">Foto (referência)</option><option value="file">Arquivo (referência)</option><option value="audio">Áudio (referência)</option><option value="link">Link</option></select><input value={eventDraft} maxLength={65536} placeholder="Adicionar texto ou referência" onChange={(event) => setEventDraft(event.target.value)} /></div>
+              <button type="submit" className="primary" disabled={!eventDraft.trim()}>Adicionar ao canal local</button>
+            </form>
+          </>}
+        </section>
+      </div>}
+      <span className="state-chip">Transporte: não conectado · distribuição global: futura</span>
+    </div>
+  </section>;
+}
+
+function EmptySection({ tab }: { tab: RoomTab }) {
+  return <section className="empty-section" aria-labelledby="empty-title">
+    <div className="empty-section-inner">
+      <span className="empty-section-kicker">{tab.label}</span>
+      <h1 id="empty-title">Seção não implementada neste marco</h1>
+      <p>Esta área faz parte do shell visual M1. Nenhum participante, arquivo, mensagem, conexão, latência ou mídia é exibido aqui.</p>
+      <span className="state-chip">{tab.emptyNote}</span>
+    </div>
+  </section>;
+}
+
+function ProfileSection({ profileId, displayName, onRenameProfile }: { profileId: string | null; displayName: string; onRenameProfile: (name: string) => void }) {
+  const [draft, setDraft] = useState(displayName);
+  useEffect(() => { setDraft(displayName); }, [displayName]);
+  return <section className="empty-section profile-section" aria-labelledby="profile-title">
+    <div className="empty-section-inner profile-inner">
+      <span className="empty-section-kicker">Perfil local</span>
+      <h1 id="profile-title">Identidade desta máquina</h1>
+      <p>Perfil automático, salvo apenas neste computador. O servidor de handshake é possibilidade futura e não é usado aqui.</p>
+      <div className="profile-id"><span>Identificador local estável</span><code>{profileId ?? '—'}</code></div>
+      <label>Nome exibido
+        <input value={draft} maxLength={64} onChange={(event) => setDraft(event.target.value)} />
+      </label>
+      <button className="primary" disabled={!draft.trim() || draft === displayName} onClick={() => onRenameProfile(draft)}>Salvar nome</button>
+    </div>
+  </section>;
+}
+
+function NotesSection({
+  notes, onCreateNote, onUpdateNote, onDeleteNote,
+}: {
+  notes: QuickNote[];
+  onCreateNote: (text: string) => void;
+  onUpdateNote: (id: string, text: string) => void;
+  onDeleteNote: (id: string) => void;
+}) {
+  const [draft, setDraft] = useState('');
+  return <section className="empty-section notes-section" aria-labelledby="notes-title">
+    <div className="empty-section-inner notes-inner">
+      <span className="empty-section-kicker">Notas Rápidas</span>
+      <h1 id="notes-title">Anotações privadas</h1>
+      <p>Notas salvas somente neste computador, vinculadas ao perfil local. Elas não são enviadas a participantes, canais ou qualquer transporte.</p>
+      <form className="note-create" onSubmit={(event) => { event.preventDefault(); if (draft.trim()) { onCreateNote(draft); setDraft(''); } }}>
+        <textarea value={draft} maxLength={5000} placeholder="Escreva uma nota privada (máx. 5000 caracteres)" onChange={(event) => setDraft(event.target.value)} />
+        <button type="submit" className="primary" disabled={!draft.trim()}>Adicionar nota</button>
+      </form>
+      {notes.length === 0 ? (
+        <div className="room-empty compact"><span className="message-icon">···</span><strong>Sem notas</strong><p>Nenhuma nota privada salva ainda.</p></div>
+      ) : (
+        <ul className="notes-list">
+          {notes.map((note) => (
+            <li key={note.id} className="note-item">
+              <textarea className="note-editor" maxLength={5000} defaultValue={note.text} onBlur={(event) => { if (event.target.value !== note.text) onUpdateNote(note.id, event.target.value); }} />
+              <div className="note-actions">
+                <small>{new Date(note.updatedAt).toLocaleString('pt-BR')}</small>
+                <button className="ghost" onClick={() => onDeleteNote(note.id)}>Excluir</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   </section>;
 }
@@ -543,6 +987,73 @@ function LogPanel({ logs, onClear, onNotice }: { logs: LogEntry[]; onClear: () =
         <span>{entry.protocol?.toUpperCase() ?? 'SISTEMA'}</span>
         <p>{entry.result}{entry.remoteAddress ? ` · ${formatEndpoint(entry.remoteAddress, entry.port)}` : ''}</p>
       </div>)}
+    </div>
+  </section>;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const value = bytes / Math.pow(1024, exponent);
+  return `${value >= 10 || exponent === 0 ? Math.round(value) : value.toFixed(1)} ${units[exponent]}`;
+}
+
+function SharedFilesSection({
+  authorizedDir, onSelect, onRevoke, onList, entries, rejections, scanning, error, available,
+}: {
+  authorizedDir: AuthorizedDirectory | null;
+  onSelect: () => void;
+  onRevoke: () => void;
+  onList: () => void;
+  entries: SharedEntry[];
+  rejections: EntryRejection[];
+  scanning: boolean;
+  error: string;
+  available: boolean;
+}) {
+  return <section className="empty-section files-section" aria-labelledby="files-title">
+    <div className="empty-section-inner files-inner">
+      <span className="empty-section-kicker">Arquivos compartilhados</span>
+      <h1 id="files-title">Diretório autorizado</h1>
+      <p>Você escolhe explicitamente um diretório. A listagem mostra apenas o conteúdo controlado dentro dele; o sistema de arquivos inteiro não é exposto. Nenhuma transferência é feita neste marco.</p>
+      {!authorizedDir ? (
+        <div className="room-empty compact"><span className="empty-avatar">+</span><strong>Nenhum diretório autorizado</strong><p>Selecione uma pasta para permitir a listagem local.</p></div>
+      ) : (
+        <>
+          <div className="files-authorized">
+            <code>{authorizedDir.path}</code>
+            <div className="files-actions">
+              <button className="ghost" onClick={onList} disabled={scanning || !available}>Listar conteúdo</button>
+              <button className="ghost" onClick={onRevoke}>Revogar autorização</button>
+            </div>
+          </div>
+          {scanning && <p className="room-note">Listando…</p>}
+          {error && <small className="room-error">{error}</small>}
+          {entries.length === 0 && rejections.length === 0 && !scanning && !error && <p className="room-note">Diretório vazio ou ainda não listado.</p>}
+          {entries.length > 0 && (
+            <ul className="files-list">
+              {entries.map((entry) => (
+                <li key={entry.relativePath} className={entry.isDirectory ? 'is-dir' : ''}>
+                  <span className="files-name">{entry.relativePath}</span>
+                  <small>{entry.isDirectory ? 'pasta' : formatBytes(entry.size)}</small>
+                </li>
+              ))}
+            </ul>
+          )}
+          {rejections.length > 0 && (
+            <div className="files-rejections">
+              <strong>{rejections.length} item(ns) não incluído(s) por limite ou segurança</strong>
+              <ul>
+                {rejections.map((rejection) => (
+                  <li key={rejection.relativePath}>{rejection.relativePath || '(raiz)'} — {rejection.reason}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
+      )}
+      {!available && <small className="room-note">Seleção de diretório disponível no executável Electron; esta inspeção web não abre o seletor.</small>}
     </div>
   </section>;
 }
