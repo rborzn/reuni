@@ -18,11 +18,11 @@ Duas instâncias com o mesmo identificador de sala, na mesma LAN IPv4, conseguem
 
 ### Resultado real
 
-_Preencher após o teste físico. Ausência de participante é falha observada de descoberta, não diagnóstico automático de firewall ou topologia._
+Concluído em 2026-08-28, com duas máquinas na mesma LAN IPv4. A máquina local exibiu 2 participantes enquanto o anúncio remoto estava ativo e observou o endereço remoto `192.168.2.155`. O anúncio remoto foi parado às 21:51:41.866 (horário local), com o aplicativo remoto permanecendo aberto; a máquina remota exibiu 0 participantes após a ação. Na verificação local seguinte, a lista exibiu 1 participante, somente o local, e informou que nenhum outro cliente era observado. A remoção ocorreu após a interrupção explícita do anúncio remoto.
 
 ### Observações
 
-A porta de descoberta é UDP `45822`; o listener é aberto somente após ação explícita. O teste cobre LAN IPv4 privada e não prova travessia de NAT, mensagens, áudio ou mídia.
+A máquina local usou o endereço IPv4 LAN `192.168.2.124`; a máquina remota foi observada como `192.168.2.155`. A porta de descoberta é UDP `45822`; o listener foi aberto por ação explícita. O teste confirma descoberta e remoção observadas na LAN IPv4 privada, mas não prova travessia de NAT, mensagens, áudio ou mídia. O desaparecimento foi observado depois de “Parar presença LAN” às 21:51:41.866, sem atribuir causa adicional a firewall ou topologia.
 
 ## EXP-001 — LAN IPv4 Direct
 
